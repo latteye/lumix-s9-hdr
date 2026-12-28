@@ -1,0 +1,38 @@
+# Build directories
+/build/
+/build-*/
+/out/
+/cmake-build-*/
+/sd_root/
+__pycache__/
+*.pyc
+
+# Compiled objects & binaries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.d
+
+# Local RAW / DNG sample outputs
+*.rw2
+*.RW2
+*.dng
+*.DNG
+*.raw
+*.RAW
+
+# Editors & OS
+.vscode/
+.vs/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
