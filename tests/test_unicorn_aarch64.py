@@ -198,10 +198,9 @@ def read_cstr(mu: Uc, addr: int, max_len: int = 256) -> str:
 
 
 def build_synth_v8_rw2(w: int, h: int, gain: float, ghost_val: float = 0.0,
-                       exposure_mode: int = 2, capture_sec: int = 0) -> bytes:
+                       exposure_mode: int = 2, capture_sec: int = 0, *,
+                       ghost_width: int = 8, ghost_height: int = 8) -> bytes:
     """Build a valid Panasonic V8 14-bit 2-strip RW2 (+ ExifIFD) in memory for ARM64 fusion test."""
-    sl = [6, 7, 6, 5, 4, 3, 3, 2, 3, 3, 4, 5, 6, 8, 8, 12, 12]
-    sc = [62, 126, 61, 28, 12, 4, 2, 0, 3, 5, 13, 29, 60, 254, 255, 4094, 4095]
     span = 16319.0 - 512.0
 
     pix = [0] * (w * h)
@@ -212,13 +211,19 @@ def build_synth_v8_rw2(w: int, h: int, gain: float, ghost_val: float = 0.0,
                 continue
             if x >= w // 2 + 2:
                 e = 2.4
-            elif x >= 8 and x < 16 and y >= 4 and y < 12 and ghost_val > 0.0:
+            elif 8 <= x < 8 + ghost_width and 4 <= y < 4 + ghost_height and ghost_val > 0.0:
                 e = ghost_val
             else:
                 e = 0.07
             v = min(16319.0, 512.0 + e * span * gain)
             pix[y * w + x] = int(v + 0.5)
+    return pack_v8_rw2(w, h, gain, pix, exposure_mode, capture_sec)
 
+
+def pack_v8_rw2(w: int, h: int, gain: float, pix: list[int],
+                exposure_mode: int = 2, capture_sec: int = 0) -> bytes:
+    sl = [6, 7, 6, 5, 4, 3, 3, 2, 3, 3, 4, 5, 6, 8, 8, 12, 12]
+    sc = [62, 126, 61, 28, 12, 4, 2, 0, 3, 5, 13, 29, 60, 254, 255, 4094, 4095]
     sw = [w // 2, w // 2]
     sx = [0, w // 2]
     strips = []
@@ -256,6 +261,7 @@ def build_synth_v8_rw2(w: int, h: int, gain: float, ghost_val: float = 0.0,
                     while bits >= 8:
                         bits -= 8
                         out.append(bitrev[(acc >> bits) & 0xFF])
+                    acc &= (1 << bits) - 1
                 if bx == 0:
                     fp = list(pred)
             pred = fp
@@ -281,7 +287,6 @@ def build_synth_v8_rw2(w: int, h: int, gain: float, ghost_val: float = 0.0,
     struct.pack_into("<HHH", buf, o_47, 2, sw[0], sw[1])
     struct.pack_into("<HHH", buf, o_48, 2, h, h)
     struct.pack_into("<HHHI I", buf, o_64, 1, 0x0122, 4, 1, tot)
-
     # Standard ExifIFD (0x8769) with ExposureTime, ISO, DateTimeOriginal, SubSecTimeOriginal & ExposureMode
     shutter_den = max(1, int(round(100.0 / max(gain, 1e-4))))
     struct.pack_into("<II", buf, o_exp_rat, 1, shutter_den)
@@ -947,12 +952,8 @@ def test_scenario_1_mode_check(s9auto_body: bytes, dat: bytes) -> None:
     print(f"  -> PASS (peak stack = {emu.stack_used_bytes()} / {STACK_SIZE} B, 0 EEPROM/OOB writes)")
 
 
-def test_scenario_2_mode_fuse(s9auto_body: bytes, dat: bytes) -> None:
-    print("[ARM64 TEST 2] MODE=FUSE full 3-frame V8 RW2 HDR fusion inside ARM64 CPU emulation...")
-    # 64x32 3-frame bracket (-2 EV, 0 EV, +2 EV with moving ghost)
-    f1 = build_synth_v8_rw2(64, 32, gain=0.25)
-    f2 = build_synth_v8_rw2(64, 32, gain=1.00)
-    f3 = build_synth_v8_rw2(64, 32, gain=4.00, ghost_val=0.30)
+def prepare_fuse_job(s9auto_body: bytes, dat: bytes, f1: bytes, f2: bytes, f3: bytes,
+                     align: bool = True) -> VenusEmulator:
     cfg = (
         "MODE=FUSE\r\n"
         "IN1=A:\\S9HDR_IN\\1.RW2\r\n"
@@ -961,7 +962,7 @@ def test_scenario_2_mode_fuse(s9auto_body: bytes, dat: bytes) -> None:
         "OUT=A:\\S9HDR_OUT.RW2\r\n"
         "ROLLOFF=1\r\n"
         "DEGHOST=1\r\n"
-        "ALIGN=1\r\n"
+        f"ALIGN={int(align)}\r\n"
     ).encode("ascii")
 
     emu = VenusEmulator({
@@ -976,6 +977,14 @@ def test_scenario_2_mode_fuse(s9auto_body: bytes, dat: bytes) -> None:
     for _ in range(6):
         emu.run_call(IMU_HOOK_ADDR)
     assert len(emu.posted_jobs) == 1
+    return emu
+
+
+def test_scenario_2_mode_fuse(s9auto_body: bytes, dat: bytes) -> None:
+    print("[ARM64 TEST 2] MODE=FUSE full 3-frame V8 RW2 HDR fusion inside ARM64 CPU emulation...")
+    emu = prepare_fuse_job(s9auto_body, dat, build_synth_v8_rw2(64, 32, gain=0.25),
+                           build_synth_v8_rw2(64, 32, gain=1.00),
+                           build_synth_v8_rw2(64, 32, gain=4.00, ghost_val=0.30))
 
     # Run the real AArch64 V8 HDR fusion job!
     emu.run_call(emu.posted_jobs[0])
@@ -1192,7 +1201,7 @@ def _build_minimal_422_jpg(w: int, h: int, luma_val: int,
                            shutter_den: int | None = None,
                            exposure_mode: int = 2,
                            capture_sec: int = 0,
-                           include_mpf: bool = False) -> bytes:
+                           include_mpf: bool = False, *, dark_patch: bool = False) -> bytes:
     """Build a minimal valid Baseline SOF0 4:2:2 JPEG (+ APP1 ExifIFD + optional APP2 MPF) for Unicorn tests."""
     if shutter_den is None:
         shutter_den = 400 if luma_val <= 80 else (25 if luma_val >= 180 else 100)
@@ -1237,7 +1246,7 @@ def _build_minimal_422_jpg(w: int, h: int, luma_val: int,
         app2_seg = b"\xFF\xE2" + struct.pack(">H", len(app2_payload) + 2) + app2_payload
 
     out = bytearray(b"\xFF\xD8") + app1_seg + app2_seg
-    out += b"\xFF\xDB\x00\x43\x00" + bytes([1] * 64)
+    out += b"\xFF\xDB\x00\x43\x00" + bytes([8 if dark_patch else 1] * 64)
     # DC0: 8 symbols (0..7), each 3-bit code 000..111
     dc_bits = bytes([0, 0, 8] + [0] * 13)
     out += b"\xFF\xC4\x00\x1B\x00" + dc_bits + bytes(range(8))
@@ -1256,8 +1265,7 @@ def _build_minimal_422_jpg(w: int, h: int, luma_val: int,
     # SOS: 3 comps using table 0/0
     out += b"\xFF\xDA\x00\x0C\x03\x01\x00\x02\x00\x03\x00\x00\x3F\x00"
 
-    # Encode MCUs: first Y block encodes diff = (luma_val - 128) * 8 (clamped to +-127 -> ssss <= 7), rest diff = 0!
-    dc_target = max(-127, min(127, (luma_val - 128) * 8))
+    dc_target = max(-127, min(127, (luma_val - 128) * (1 if dark_patch else 8)))
     bitbuf = 0
     bitcnt = 0
     scan = bytearray()
@@ -1275,21 +1283,23 @@ def _build_minimal_422_jpg(w: int, h: int, luma_val: int,
 
     mcu_cols = (w + 15) // 16
     mcu_rows = (h + 7) // 8
-    first_y = True
-    for _ in range(mcu_rows * mcu_cols):
+    prev = 0
+    for mcu in range(mcu_rows * mcu_cols):
+        x, y = mcu % mcu_cols, mcu // mcu_cols
+        dc = -56 if dark_patch and 3 <= x < 7 and 4 <= y < 10 else dc_target
+        diff = dc - prev
+        prev = dc
+        assert abs(diff) <= 127
         # Y0, Y1, Cb, Cr
         for bi in range(4):
-            if bi == 0 and first_y and dc_target != 0:
-                mag = abs(dc_target)
+            if bi == 0 and diff != 0:
+                mag = abs(diff)
                 ssss = mag.bit_length()
                 put_bits(ssss, 3)  # 3-bit code for symbol `ssss`
-                vbits = dc_target if dc_target > 0 else (dc_target + (1 << ssss) - 1)
+                vbits = diff if diff > 0 else (diff + (1 << ssss) - 1)
                 put_bits(vbits, ssss)
-                first_y = False
             else:
                 put_bits(0, 3)  # diff=0 -> symbol 0 (000)
-                if bi == 0:
-                    first_y = False
             put_bits(0, 1)  # EOB (0)
     if bitcnt > 0:
         put_bits((1 << (8 - bitcnt)) - 1, 8 - bitcnt)
@@ -1305,11 +1315,11 @@ def _build_minimal_422_jpg(w: int, h: int, luma_val: int,
     return bytes(out)
 
 
-def test_scenario_7_pure_jpg_hud_and_ram_stage(s9auto_body: bytes, dat: bytes) -> None:
-    print("[ARM64 TEST 6] KEEP_RW2=0 pure LUT-JPG RAM-staged HDR (+ MPF 512B pad) + live HUD...")
+def prepare_jpeg_job(s9auto_body: bytes, dat: bytes, frames: list[bytes],
+                     options: bytes = b"") -> VenusEmulator:
     emu = VenusEmulator({
         "A:\\S9HDR.DAT": dat,
-        "A:\\S9HDR.CFG": b"MODE=MENU\r\nHDR_MODE=ON\r\nEV_STEP=2\r\nBG_FUSE=0\r\nKEEP_RW2=0\r\nSAVE_ORIGINALS=0\r\n",
+        "A:\\S9HDR.CFG": b"MODE=MENU\r\nHDR_MODE=ON\r\nEV_STEP=2\r\nBG_FUSE=0\r\nKEEP_RW2=0\r\nSAVE_ORIGINALS=0\r\n" + options,
     })
     emu.mu.mem_write(P06_KEY_HOOK_ADDR + 4, INSN_RET)
     emu.mu.mem_write(CLIPNUM_RO, struct.pack("<H", 102))
@@ -1320,13 +1330,10 @@ def test_scenario_7_pure_jpg_hud_and_ram_stage(s9auto_body: bytes, dat: bytes) -
         emu.run_call(IMU_HOOK_ADDR)
     emu.run_call(emu.posted_jobs.pop(0))
 
-    # Fire shutter & write 3 64x256 (32 MCU rows -> multiple HUD updates!) MPF 4:2:2 JPEGs + 3 RW2s
     _send_p06_key(emu, b0_raw=0x300, b0_edge=0x300)
     _send_p06_key(emu, b0_raw=0, b0_edge=0)
-    for idx, luma in enumerate((132, 68, 210), start=1):
-        emu.vfs[f"A:\\DCIM\\102_PANA\\P102020{idx}.JPG"] = bytearray(
-            _build_minimal_422_jpg(64, 256, luma, include_mpf=True)
-        )
+    for idx, frame in enumerate(frames, start=1):
+        emu.vfs[f"A:\\DCIM\\102_PANA\\P102020{idx}.JPG"] = bytearray(frame)
         emu.vfs[f"A:\\DCIM\\102_PANA\\P102020{idx}.RW2"] = bytearray(b"UNUSED_RW2")
         emu._register_ldb_if_dcim(f"A:\\DCIM\\102_PANA\\P102020{idx}.JPG")
         emu._register_ldb_if_dcim(f"A:\\DCIM\\102_PANA\\P102020{idx}.RW2")
@@ -1334,6 +1341,13 @@ def test_scenario_7_pure_jpg_hud_and_ram_stage(s9auto_body: bytes, dat: bytes) -
     for _ in range(3):
         emu.run_call(IMU_HOOK_ADDR)
     assert len(emu.posted_jobs) == 1
+    return emu
+
+
+def test_scenario_7_pure_jpg_hud_and_ram_stage(s9auto_body: bytes, dat: bytes) -> None:
+    print("[ARM64 TEST 6] KEEP_RW2=0 pure LUT-JPG RAM-staged HDR + live HUD under DISP_GATE flip...")
+    frames = [_build_minimal_422_jpg(64, 256, luma, include_mpf=True) for luma in (132, 68, 210)]
+    emu = prepare_jpeg_job(s9auto_body, dat, frames)
 
     from unicorn import UC_HOOK_BLOCK
     hud_refreshes = [0]

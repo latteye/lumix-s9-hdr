@@ -1088,7 +1088,7 @@ static void test_rw2_v8_encoder_and_hdr_fusion(void) {
     /* Ghost patch at (x=14, y=12): should stay close to 0.08 * span + 512 (~1777), NOT +2 EV ghost (~3989) */
     CHECK(s9_rw2_read_raw_row(&fr, 12, r0) == S9_OK, "read fused ghost row");
     double ghost_e = ((double)r0[14] - 512.0) / span;
-    CHECK(fabs(ghost_e - 0.08) < 0.02, "moving ghost rejected (stays near ref 0.08)");
+    CHECK(fabs(ghost_e - 0.08) * span < 2.0, "strong motion leaves at most rounding noise");
 
     /* Warm highlight 2x2 quad at (x=32, y=10..11): must NOT clip and must preserve G/R=0.75, B/R=0.50 */
     CHECK(s9_rw2_read_raw_row(&fr, 10, r0) == S9_OK, "read fused hl row 10");

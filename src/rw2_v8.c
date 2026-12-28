@@ -448,26 +448,17 @@ int s9_v8_open(struct s9_v8_decoder **out_dec, s9_io_t *io,
         dec->symbols[i].mask = (uint16_t)(0xFFFFu << (16u - len));
     }
 
-    /* Populate 12-bit direct LUT preserving Panasonic first-match symbol priority */
-    for (uint32_t li = 0; li < S9_V8_LUT_SIZE; ++li) {
-        uint16_t probe = (uint16_t)(li << (16u - S9_V8_LUT_BITS));
-        uint16_t probe_mask = (uint16_t)((0xFFFFu << (16u - S9_V8_LUT_BITS)) & 0xFFFFu);
-        uint8_t llen = 0, lcat = 0;
-        for (uint32_t si = 0; si < num_sym; ++si) {
-            if (dec->symbols[si].bitcount <= S9_V8_LUT_BITS) {
-                if ((probe & dec->symbols[si].mask) == dec->symbols[si].shifted_code) {
-                    llen = dec->symbols[si].bitcount;
-                    lcat = dec->symbols[si].diff_cat;
-                    break;
-                }
-            } else {
-                if ((dec->symbols[si].shifted_code & probe_mask) == probe) {
-                    llen = 0xFFu;
-                    break;
-                }
-            }
+    /* Fill whole prefix ranges in reverse priority; calloc leaves invalid codes zero. */
+    for (uint32_t i = num_sym; i-- > 0u;) {
+        uint32_t first = dec->symbols[i].shifted_code >> (16u - S9_V8_LUT_BITS);
+        uint32_t len = dec->symbols[i].bitcount;
+        if (len > S9_V8_LUT_BITS) {
+            dec->lut_packed[first] = 0xFFu;
+        } else {
+            uint32_t count = 1u << (S9_V8_LUT_BITS - len);
+            uint16_t packed = (uint16_t)((i << 8) | len);
+            for (uint32_t j = 0; j < count; ++j) dec->lut_packed[first + j] = packed;
         }
-        dec->lut_packed[li] = (uint16_t)(((uint16_t)lcat << 8) | (uint16_t)llen);
     }
 
     /* 2. Parse strip byte offsets (0x0044), line offsets (0x0045), bit sizes (0x0046), widths (0x0047), heights (0x0048) */

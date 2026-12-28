@@ -132,7 +132,7 @@ Want the camera to **automatically switch into 3-shot AEB** when HDR is `ON/AUTO
 | `[1/2]` | **保留 HDR RW2** (Keep HDR RW2) | **`开启 (JPG+RW2)`** / `关闭 (仅JPG极速)` | Set to `关闭` to skip RAW completely and merge 3 LUT JPEGs in ~1–2 seconds. |
 | `[1/2]` | **保留包围原图** (Save Originals) | `不保留 (仅留成片)` / **`保留 (_EV1..3)`** | Default preserves originals as `_EV1.._EV3`; switch to `不保留` once comfortable. |
 | `[1/2]` | **手持防抖对齐** (Handheld Align) | `关闭` (OFF) / `陀螺仪` (Gyro) / **`像素精配准` (Fine)** | Supports live BIS gyro priors (with automatic block-match fallback) and 1:1 edge-gradient ROI matching. |
-| `[1/2]` | **运动去鬼影** (De-Ghosting) | `关闭` (OFF) / **`标准` (Standard)** / `强力` (Strong) | Anchors moving subjects/foliage to the `0 EV` reference exposure. |
+| `[1/2]` | **运动去鬼影** (De-Ghosting) | `关闭` (OFF) / **`标准` (Standard)** / `强力` (Strong) | JPEG uses available camera thumbnails to estimate exposure differences and feather moving regions into the reference. Large images without usable thumbnails retain chroma detection. RAW rejects inconsistent samples using noise and exposure tolerances. Strong can reduce denoising and dynamic range in moving areas. |
 | `[2/2]` | **菜单唤醒按键** (Wake Shortcut) | `删除` / **`删除+Q`** / `Q` | Customizes the Live-View shortcut that opens this menu (default `删除+Q`, zero single-key conflict). |
 | `[2/2]` | **立即合成最近3张 [测试]** (Fuse Last 3 [Test]) | Press `MENU/SET` | Manually triggers HDR fusion on the latest 3 shots in the active DCIM folder (for testing). |
 
@@ -198,7 +198,12 @@ python tools/build_sd_pack.py
 
 # Run all 9 AArch64 Unicorn hardware-safety & functional emulation scenarios
 python tests/test_unicorn_aarch64.py
+
+# Check RAW instruction counts, residuals and neutral JPEG motion with the matching build map
+python tests/bench_hdr.py
 ```
+
+The benchmark uses pre-aligned synthetic frames with alignment disabled. `kernel` estimates instructions in the three-frame NEON kernel; `job` includes self-test, codecs and simulated I/O. Compare builds made with the same toolchain. Small frames amplify setup costs; instruction counts are not camera timings.
 
 ---
 

@@ -1851,6 +1851,7 @@ typedef struct coarse_mertens_field {
     uint32_t h;
     uint8_t  weights[3][COARSE_MAX_W * COARSE_MAX_H]; /* Normalized [0..255], sum ~= 255 */
     bool     valid;
+    bool     motion; /* Plane 0 holds motion; its exposure weight is 255 - w1 - w2. */
 } coarse_mertens_field_t;
 
 static void pyr_downsample_u8(const uint8_t *src, uint32_t sw, uint32_t sh,
@@ -2403,20 +2404,118 @@ static void export_coarse_field(
     out_coarse->valid = true;
 }
 
-/*
- * Run true 5-level Mertens Laplacian Pyramid Exposure Fusion on small RGB images
- * (e.g. 160x120 IFD1 thumbnails), producing:
- *   1) Fused 8-bit RGB thumbnail (`out_rgb`)
- *   2) Pyramid-smoothed global weight map (`out_coarse`, <= 80x60) for guiding
- *      full-resolution streaming fusion without halos or strip boundaries!
- */
+#if defined(__clang__)
+__attribute__((minsize))
+#endif
+static S9_JPEG_NOINLINE void detect_motion(uint8_t *const rgb[3], uint32_t w, uint32_t h,
+                                           const s9_align_offset_t shifts[3], int threshold,
+                                           coarse_mertens_field_t *cf, uint16_t *hist,
+                                           uint8_t *mask) {
+    /* Estimate the actual LUT response from aligned thumbnail pairs, not a fixed gamma. */
+    uint32_t n = cf->w * cf->h;
+    memset(mask, 0, n);
+    for (int k = 1; k < 3; ++k) {
+        uint8_t expected[16];
+        memset(hist, 0, 16 * 32 * sizeof(*hist));
+        for (int pass = 0; pass < 2; ++pass) {
+            unsigned step = pass ? 1u : 2u;
+            for (uint32_t y = 0; y < h; y += step) {
+                uint32_t sy = y + shifts[k].dy;
+                if (sy >= h) continue;
+                for (uint32_t x = 0; x < w; x += step) {
+                    uint32_t sx = x + shifts[k].dx;
+                    if (sx >= w) continue;
+                    unsigned r = rgb[0][3 * (y * w + x) + 1];
+                    unsigned m = rgb[k][3 * (sy * w + sx) + 1];
+                    if (!pass) {
+                        hist[(r >> 4) * 32 + (m >> 3)]++;
+                    } else {
+                        int d = (int)m - expected[r >> 4];
+                        if (d < 0) d = -d;
+                        if (d <= threshold || expected[r >> 4] == 0) continue;
+                        uint32_t i = (y * cf->h / h) * cf->w + x * cf->w / w;
+                        mask[i] = clamp_u8(mask[i] + (d - threshold) * 2);
+                    }
+                }
+            }
+            if (pass) break;
+            for (unsigned b = 0; b < 16; ++b) {
+                const uint16_t *bins = hist + b * 32;
+                int sum = 0;
+                for (unsigned j = 0; j < 32; ++j) sum += bins[j];
+                if (sum < 4) {
+                    expected[b] = 0;
+                    continue;
+                }
+                unsigned j = 0;
+                while (j < 31 && sum > 2 * bins[j]) sum -= 2 * bins[j++];
+                expected[b] = (uint8_t)(8 * j + 4);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        unsigned a = mask[i];
+        a += mask[i >= cf->w ? i - cf->w : i];
+        a += mask[i + cf->w < n ? i + cf->w : i];
+        a += mask[i % cf->w ? i - 1 : i];
+        a += mask[i % cf->w + 1 < cf->w ? i + 1 : i];
+        cf->weights[0][i] = clamp_u8(((int)a - 300) / 2);
+    }
+    /* Expand coherent motion over the blurred boundary, not isolated noisy pixels. */
+    for (uint32_t y = 0; y < cf->h; ++y) {
+        for (uint32_t x = 0; x < cf->w; ++x) {
+            uint32_t i = y * cf->w + x;
+            uint8_t a = cf->weights[0][i];
+            if (x && cf->weights[0][i - 1] > a) a = cf->weights[0][i - 1];
+            if (x + 1 < cf->w && cf->weights[0][i + 1] > a) a = cf->weights[0][i + 1];
+            mask[i] = a;
+        }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        uint8_t a = mask[i];
+        if (i >= cf->w && mask[i - cf->w] > a) a = mask[i - cf->w];
+        if (i + cf->w < n && mask[i + cf->w] > a) a = mask[i + cf->w];
+        cf->weights[0][i] = a;
+    }
+    /* Bridge low-contrast gaps inside a moving subject, stopping at reference edges. */
+    uint8_t *guide = (uint8_t *)hist;
+    for (uint32_t y = 0; y < cf->h; ++y) {
+        for (uint32_t x = 0; x < cf->w; ++x) {
+            uint32_t sx = x * w / cf->w, sy = y * h / cf->h;
+            guide[y * cf->w + x] = rgb[0][3 * (sy * w + sx) + 1];
+        }
+    }
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        const uint8_t *src = pass & 1 ? mask : cf->weights[0];
+        uint8_t *dst = pass & 1 ? cf->weights[0] : mask;
+        uint32_t step = (pass & 1) ? cf->w : 1;
+        uint32_t limit = (pass & 1) ? cf->h : cf->w;
+        for (uint32_t i = 0; i < n; ++i) {
+            uint8_t a = src[i];
+            if (a < 255) {
+                uint32_t pos = (pass & 1) ? i / cf->w : i % cf->w;
+                if (pos && src[i - step] > a && (unsigned)(guide[i] - guide[i - step] + 10) <= 20)
+                    a = src[i - step];
+                if (pos + 1 < limit && src[i + step] > a && (unsigned)(guide[i] - guide[i + step] + 10) <= 20)
+                    a = src[i + step];
+            }
+            dst[i] = a;
+        }
+    }
+    cf->motion = true;
+}
+
+/* Reuse the five-level thumbnail pyramid workspace for motion detection after collapse. */
+#if defined(__clang__)
+__attribute__((minsize))
+#endif
 static int mertens_fuse_small_rgb(uint8_t *const in_rgb[3],
                                   uint32_t w, uint32_t h,
                                   const s9_align_offset_t shifts_th[3],
                                   const uint16_t exp_lut[256],
                                   const s9_alloc_t *alloc,
                                   uint8_t *out_rgb,
-                                  coarse_mertens_field_t *out_coarse) {
+                                  coarse_mertens_field_t *out_coarse, float deghost) {
     uint32_t lw[MERTENS_PYR_LEVELS], lh[MERTENS_PYR_LEVELS], loff[MERTENS_PYR_LEVELS];
     uint32_t total_px = 0u;
     lw[0] = w; lh[0] = h;
@@ -2543,6 +2642,21 @@ static int mertens_fuse_small_rgb(uint8_t *const in_rgb[3],
         }
     }
 
+    if (deghost > 0.01f && out_coarse && out_coarse->valid && w * h >= 512u) {
+        detect_motion(in_rgb, w, h, shifts_th, deghost >= 1.5f ? 18 : 28,
+                      out_coarse, (uint16_t *)i_pyr, w_pyr[0]);
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                uint32_t i = (y * out_coarse->h / h) * out_coarse->w + x * out_coarse->w / w;
+                unsigned a = out_coarse->weights[0][i];
+                if (!a) continue;
+                for (unsigned c = 0; c < 3; ++c) {
+                    uint32_t j = (y * w + x) * 3 + c;
+                    out_rgb[j] = (uint8_t)((a * in_rgb[0][j] + (255 - a) * out_rgb[j] + 127) / 255);
+                }
+            }
+        }
+    }
     for (int k = 0; k < 3; ++k) s9_free(alloc, w_pyr[k]);
     s9_free(alloc, i_pyr);
     s9_free(alloc, out_pyr);
@@ -2632,13 +2746,13 @@ static size_t encode_rgb_to_mem_jpeg(const uint8_t *rgb, uint32_t w, uint32_t h,
 
 /* ---------------- Streaming Full-Resolution Guided Mertens Engine ---------------- */
 
-static inline void sample_coarse_weights(const coarse_mertens_field_t *cf,
+static S9_JPEG_NOINLINE uint32_t sample_coarse_weights(const coarse_mertens_field_t *cf,
                                          uint32_t x, uint32_t y,
                                          uint32_t full_w, uint32_t full_h,
                                          uint32_t out_w[3]) {
     if (!cf || !cf->valid || cf->w < 2u || cf->h < 2u) {
         out_w[0] = 115u; out_w[1] = 70u; out_w[2] = 70u;
-        return;
+        return 0;
     }
     /* Fixed-point Q8 bilinear interpolation across coarse [cw x ch] grid */
     uint32_t gx_q8 = (uint32_t)(((uint64_t)x * (uint64_t)(cf->w - 1u) * 256ull) / (uint64_t)(full_w > 1u ? full_w - 1u : 1u));
@@ -2655,6 +2769,10 @@ static inline void sample_coarse_weights(const coarse_mertens_field_t *cf,
         uint32_t bot = cf->weights[k][i10] * (256u - fx) + cf->weights[k][i11] * fx;
         out_w[k] = (top * (256u - fy) + bot * fy + 32768u) >> 16;
     }
+    if (!cf->motion) return 0;
+    uint32_t motion = out_w[0];
+    out_w[0] = out_w[1] + out_w[2] < 255 ? 255 - out_w[1] - out_w[2] : 0;
+    return motion;
 }
 
 typedef struct aligned_dec_stream {
@@ -2726,8 +2844,8 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8_neon_interior(const yuv422_strip8_t s
                 const uint8_t *crp = strip_cr(&s[k], r) + (sx_row[k] >> 1) + coff;
 
                 uint32_t cb4_raw, cr4_raw;
-                memcpy(&cb4_raw, cbp, 4u);
-                memcpy(&cr4_raw, crp, 4u);
+                __builtin_memcpy(&cb4_raw, cbp, 4u);
+                __builtin_memcpy(&cr4_raw, crp, 4u);
                 uint16x4_t cb4 = vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(cb4_raw))));
                 uint16x4_t cr4 = vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(cr4_raw))));
                 cb_u32[k] = vmovl_u16(cb4);
@@ -2769,7 +2887,8 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8_neon_interior(const yuv422_strip8_t s
                 uint16x8_t egb  = vshrq_n_u16(vmull_u8(er8, eg8), 8);
                 uint16x8_t ergb = vmaxq_u16(vshrq_n_u16(vmull_u8(vmovn_u16(egb), eb8), 6), vdupq_n_u16(1u));
 
-                uint16x8_t cs = vshrq_n_u16(vmulq_u16(con, sat), 4);
+                uint16x8_t cs = vcombine_u16(vshrn_n_u32(vmull_u16(vget_low_u16(con), vget_low_u16(sat)), 4),
+                                             vshrn_n_u32(vmull_high_u16(con, sat), 4));
                 uint32x4_t w0 = vmaxq_u32(vshrq_n_u32(vmull_u16(vget_low_u16(cs), vget_low_u16(ergb)), 7), vdupq_n_u32(1u));
                 uint32x4_t w1 = vmaxq_u32(vshrq_n_u32(vmull_high_u16(cs, ergb), 7), vdupq_n_u32(1u));
                 if (k == 0) {
@@ -2790,8 +2909,9 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8_neon_interior(const yuv422_strip8_t s
                     if (do_dg) {
                         int16x8_t dchr = vaddq_s16(vabdq_s16(rgk, rg0), vabdq_s16(bgk, bg0));
                         uint16x8_t gm = vandq_u16(y0_ok, vcgtq_s16(dchr, vdupq_n_s16(dg_lim_s)));
-                        gml = vmovl_u16(vget_low_u16(gm));
-                        gmh = vmovl_high_u16(gm);
+                        /* vbsl requires all 32 bits set, not a zero-extended 0xffff. */
+                        gml = vreinterpretq_u32_s32(vmovl_s16(vreinterpret_s16_u16(vget_low_u16(gm))));
+                        gmh = vreinterpretq_u32_s32(vmovl_high_s16(vreinterpretq_s16_u16(gm)));
                         flo = vbslq_f32(gml, vdupq_n_f32(1.0f), flo);
                         fhi = vbslq_f32(gmh, vdupq_n_f32(1.0f), fhi);
                     }
@@ -2875,8 +2995,8 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8_neon_interior(const yuv422_strip8_t s
             uint8x8_t ocr8 = vmovn_u16(vcombine_u16(vmovn_u32(vcvtq_u32_f32(vaddq_f32(fcr, vdupq_n_f32(0.5f)))), vdup_n_u16(0u)));
             uint32_t cb_out4 = vget_lane_u32(vreinterpret_u32_u8(ocb8), 0);
             uint32_t cr_out4 = vget_lane_u32(vreinterpret_u32_u8(ocr8), 0);
-            memcpy(out_cb + r * 8u + coff, &cb_out4, 4u);
-            memcpy(out_cr + r * 8u + coff, &cr_out4, 4u);
+            __builtin_memcpy(out_cb + r * 8u + coff, &cb_out4, 4u);
+            __builtin_memcpy(out_cr + r * 8u + coff, &cr_out4, 4u);
         }
     }
 }
@@ -3137,6 +3257,17 @@ static S9_JPEG_NOINLINE int decode_aligned_strip_row(aligned_dec_stream_t stream
     return rc;
 }
 
+/* Interpolate at pixel centers; left and right are Q3 alpha values. */
+static inline void blend_anchor_row(uint8_t *dst, const uint8_t *src, unsigned len,
+                                    int left, int right) {
+    int step = (right - left) * (16 / (int)len);
+    int a = left * 32 + step;
+    for (unsigned j = 0; j < len; ++j, a += 2 * step) {
+        unsigned alpha = (unsigned)(a + 128) >> 8;
+        dst[j] = (uint8_t)((alpha * src[j] + (255 - alpha) * dst[j] + 127) / 255);
+    }
+}
+
 static S9_JPEG_NOINLINE void fuse_and_encode_strip_row(uint8_t *const slot_buf[3],
                                                        const int32_t dxs[3],
                                                        uint32_t pw,
@@ -3160,8 +3291,8 @@ static S9_JPEG_NOINLINE void fuse_and_encode_strip_row(uint8_t *const slot_buf[3
     uint32_t y_t = ((uint32_t)mr * 8u < h) ? ((uint32_t)mr * 8u) : (h - 1u);
     uint32_t y_b = ((uint32_t)mr * 8u + 8u < h) ? ((uint32_t)mr * 8u + 8u) : (h - 1u);
     uint32_t prev_gw_tr[3], prev_gw_br[3];
-    sample_coarse_weights(coarse, 0u, y_t, w, h, prev_gw_tr);
-    sample_coarse_weights(coarse, 0u, y_b, w, h, prev_gw_br);
+    uint32_t tr = sample_coarse_weights(coarse, 0u, y_t, w, h, prev_gw_tr);
+    uint32_t br = sample_coarse_weights(coarse, 0u, y_b, w, h, prev_gw_br);
 
     for (uint32_t mc = 0u; mc < mcu_cols; ++mc) {
         uint32_t x_base = mc * 16u;
@@ -3169,15 +3300,35 @@ static S9_JPEG_NOINLINE void fuse_and_encode_strip_row(uint8_t *const slot_buf[3
         uint32_t gw_bl[3] = { prev_gw_br[0], prev_gw_br[1], prev_gw_br[2] };
         uint32_t gw_tr[3], gw_br[3];
         uint32_t x_r = (x_base + 16u < w) ? (x_base + 16u) : (w - 1u);
-        sample_coarse_weights(coarse, x_r, y_t, w, h, gw_tr);
-        sample_coarse_weights(coarse, x_r, y_b, w, h, gw_br);
+        uint32_t tl = tr, bl = br;
+        tr = sample_coarse_weights(coarse, x_r, y_t, w, h, gw_tr);
+        br = sample_coarse_weights(coarse, x_r, y_b, w, h, gw_br);
         for (int k = 0; k < 3; ++k) {
             prev_gw_tr[k] = gw_tr[k];
             prev_gw_br[k] = gw_br[k];
         }
 
+        /* Fully moving MCUs need neither Mertens weights nor an intermediate copy. */
+        if ((tl & tr & bl & br) == 255u && dxs[0] == 0) {
+            const uint8_t *y = strip_y(s_arr, 0) + x_base;
+            enc_block_8x8(enc, y, pw, 0, 0);
+            enc_block_8x8(enc, y + 8, pw, 0, 0);
+            enc_block_8x8(enc, strip_cb(s_arr, 0) + (x_base >> 1), pw >> 1, 1, 1);
+            enc_block_8x8(enc, strip_cr(s_arr, 0) + (x_base >> 1), pw >> 1, 2, 1);
+            continue;
+        }
         fuse_mcu_16x8(s_arr, dxs, x_base, w, gw_tl, gw_tr, gw_bl, gw_br,
                       deghost_thr, luts, out_y, out_cb, out_cr);
+        if ((tl | tr | bl | br) && dxs[0] == 0) {
+            for (unsigned r = 0; r < 8; ++r) {
+                unsigned fy = 2 * r + 1;
+                int left = (int)(tl * (16 - fy) + bl * fy + 1) >> 1;
+                int right = (int)(tr * (16 - fy) + br * fy + 1) >> 1;
+                blend_anchor_row(out_y + r * 16, strip_y(s_arr, r) + x_base, 16, left, right);
+                blend_anchor_row(out_cb + r * 8, strip_cb(s_arr, r) + (x_base >> 1), 8, left, right);
+                blend_anchor_row(out_cr + r * 8, strip_cr(s_arr, r) + (x_base >> 1), 8, left, right);
+            }
+        }
 
         enc_block_8x8(enc, out_y,      16u, 0, 0);
         enc_block_8x8(enc, out_y + 8u, 16u, 0, 0);
@@ -3614,7 +3765,7 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
             }
             uint8_t *th_out_rgb = (uint8_t *)s9_malloc(al, tw * th * 3u);
             if (th_out_rgb) {
-                if (mertens_fuse_small_rgb(th_rgb, tw, th, th_sh, luts->exp_lut, al, th_out_rgb, coarse) == S9_OK) {
+                if (mertens_fuse_small_rgb(th_rgb, tw, th, th_sh, luts->exp_lut, al, th_out_rgb, coarse, c.deghost_strength) == S9_OK) {
                     size_t cap = (ex[0].ifd1_thumb_cap < 18432u) ? ex[0].ifd1_thumb_cap : 18432u;
                     fused_thumb_jpg = (uint8_t *)s9_malloc(al, cap);
                     if (fused_thumb_jpg) {
@@ -3653,7 +3804,7 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
             }
             uint8_t *sm_out = (uint8_t *)s9_malloc(al, sw * sh * 3u);
             if (sm_out) {
-                (void)mertens_fuse_small_rgb(sm_rgb, sw, sh, st.shifts, luts->exp_lut, al, sm_out, coarse);
+                (void)mertens_fuse_small_rgb(sm_rgb, sw, sh, st.shifts, luts->exp_lut, al, sm_out, coarse, c.deghost_strength);
                 s9_free(al, sm_out);
             }
         }
