@@ -1320,7 +1320,7 @@ static int fuse_to_rw2_v8_pass(s9_rw2_reader_t *readers,
                                     g_idx = 1;
                                     continue;
                                 }
-                                while (g_idx - s9_raw_load_acq(&smp_ctx->consumed_idx) >= S9_V8_SMP_RING) {
+                                while (s9_raw_load_acq(&smp_ctx->consumed_idx) < g_idx - S9_V8_SMP_RING) {
                                     s9_raw_cpu_relax();
                                 }
                                 if (smp_ctx->consumer_rc != S9_OK) {

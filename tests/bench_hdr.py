@@ -69,6 +69,26 @@ def main():
         error = abs(luma[6 * 10 + 5] - 128)
         print(f"neutral JPEG level={level} motion error={error}")
         assert error <= 1 if level else error > 10
+        if level == 1:
+            single = bytes(emu.vfs[r"A:\DCIM\102_PANA\P1020203.JPG"])
+
+    emu = prepare_jpeg_job(body, dat, frames, b"ALIGN_MODE=OFF\r\nDEGHOST_LEVEL=1\r\n")
+    events = []
+    for name in ("decode_aligned_strip_row", "enc_block_8x8", "skip_block_8x8"):
+        addr, = (int(line.split()[0], 16) for line in lines.splitlines()
+                 if line.endswith(" " + name))
+        emu.mu.hook_add(UC_HOOK_CODE, lambda mu, a, s, tag: events.append(tag),
+                        user_data=name, begin=addr, end=addr)
+    emu.run_dual_core_job(emu.posted_jobs.pop(0), quantum=4000)
+    log = emu.vfs[r"A:\S9HDR.TXT"]
+    assert b"SMP_JPG=2" in log and b"STATUS=OK" in log and not emu.core1_sd_calls
+    assert single == emu.vfs[r"A:\DCIM\102_PANA\P1020203.JPG"]
+    # Slot 1 must be writable while the first row's 40 blocks are still encoding.
+    second = events.index("decode_aligned_strip_row", events.index("decode_aligned_strip_row") + 1)
+    assert events[:second].count("enc_block_8x8") < 40
+    skipped = events.count("skip_block_8x8")
+    assert skipped > 0
+    print(f"dual JPEG: overlapping rows, {skipped} skipped blocks, identical bytes")
 
 
 if __name__ == "__main__":

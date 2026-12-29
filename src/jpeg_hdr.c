@@ -1156,9 +1156,13 @@ static int dec_block_8x8(jpeg_stream_dec_t *d, jpeg_comp_t *c, uint8_t *out_rows
         d->bitbuf = bitbuf;
         d->bitcnt = bitcnt;
         uint8_t dc_px = clamp_u8(128 + (((int32_t)dc_deq + 4) >> 3));
-        uint64_t pat = (uint64_t)dc_px * 0x0101010101010101ULL;
         for (uint32_t r = 0u; r < 8u; ++r) {
+#if S9_JPEG_NEON
+            vst1_u8(out_rows + r * stride, vdup_n_u8(dc_px));
+#else
+            uint64_t pat = (uint64_t)dc_px * 0x0101010101010101ULL;
             memcpy(out_rows + r * stride, &pat, 8u);
+#endif
         }
         return S9_OK;
     }
@@ -1474,10 +1478,9 @@ static inline uint8_t *strip_cr(const yuv422_strip8_t *s, uint32_t r) {
 }
 
 #if defined(__GNUC__) || defined(__clang__)
-static __attribute__((noinline)) int jpeg_dec_read_strip8(jpeg_stream_dec_t *d, const yuv422_strip8_t *dst) {
-#else
-static int jpeg_dec_read_strip8(jpeg_stream_dec_t *d, const yuv422_strip8_t *dst) {
+__attribute__((noinline))
 #endif
+static int jpeg_dec_read_strip8(jpeg_stream_dec_t *d, const yuv422_strip8_t *dst, const uint8_t *skip) {
     uint8_t blk_cb[64], blk_cr[64], blk_y[64];
     uint32_t step_x = (d->max_h == 2u) ? 16u : 8u;
 
@@ -1491,6 +1494,13 @@ static int jpeg_dec_read_strip8(jpeg_stream_dec_t *d, const yuv422_strip8_t *dst
 
         uint32_t x0 = mc * step_x;
         if (d->max_h == 2u && d->max_v == 1u) {
+            if (skip && (skip[mc >> 3] & (1u << (mc & 7u)))) {
+                if (skip_block_8x8(d, &d->comps[0]) != S9_OK ||
+                    skip_block_8x8(d, &d->comps[0]) != S9_OK ||
+                    skip_block_8x8(d, &d->comps[1]) != S9_OK ||
+                    skip_block_8x8(d, &d->comps[2]) != S9_OK) return S9_ERR_FORMAT;
+                continue;
+            }
             /* Native Panasonic S9 4:2:2: Y0, Y1, Cb, Cr -> zero-copy into strip! */
             if (dec_block_8x8(d, &d->comps[0], strip_y(dst, 0u) + x0,       dst->pitch_w) != S9_OK) return S9_ERR_FORMAT;
             if (dec_block_8x8(d, &d->comps[0], strip_y(dst, 0u) + x0 + 8u,  dst->pitch_w) != S9_OK) return S9_ERR_FORMAT;
@@ -1544,7 +1554,7 @@ typedef struct jpeg_stream_enc {
     uint8_t  mcu_cb[8 * 8];
     uint8_t  mcu_cr[8 * 8];
     int32_t  nat_buf[64];
-    int16_t  qzz_buf[64];
+    int16_t  quant_buf[64];
 } jpeg_stream_enc_t;
 
 static void build_huff_enc(jpeg_huff_enc_t *e, const uint8_t bits[16], const uint8_t *vals, uint32_t nvals) {
@@ -1623,28 +1633,63 @@ static inline int bit_mag_len(uint32_t v) {
 #define S9_JPEG_NOINLINE
 #endif
 
+#if S9_JPEG_NEON && defined(__aarch64__)
+static inline int32x4_t quantize_four(const int32_t *src, const uint16_t *half, const uint32_t *inv) {
+    int32x4_t v = vld1q_s32(src);
+    uint32x4_t mag = vaddw_u16(vreinterpretq_u32_s32(vabsq_s32(v)), vld1_u16(half));
+    uint32x4_t recip = vld1q_u32(inv);
+    uint64x2_t lo = vmull_u32(vget_low_u32(mag), vget_low_u32(recip));
+    uint64x2_t hi = vmull_high_u32(mag, recip);
+    int32x4_t q = vreinterpretq_s32_u32(vuzp2q_u32(vreinterpretq_u32_u64(lo), vreinterpretq_u32_u64(hi)));
+    return vbslq_s32(vcltzq_s32(v), vnegq_s32(q), q);
+}
+#endif
+
 static S9_JPEG_NOINLINE void enc_block_8x8(jpeg_stream_enc_t *e, const uint8_t *rows, uint32_t stride,
                           int comp_idx, int tbl_idx) {
     int32_t *nat = e->nat_buf;
-    int16_t *qzz = e->qzz_buf;
+    int16_t *quant = e->quant_buf;
     jpeg_fdct_8x8(rows, stride, nat);
     const uint16_t *qhalf = e->qt_half[tbl_idx];
     const uint32_t *qinv  = e->qt_inv32[tbl_idx];
     const jpeg_huff_enc_t *dh = &e->dc_enc[tbl_idx];
     const jpeg_huff_enc_t *ah = &e->ac_enc[tbl_idx];
 
-    int last_nz = 0;
-    for (int k = 0; k < 64; ++k) {
-        int32_t v = nat[k_zigzag[k]];
-        uint32_t mag = (uint32_t)((v < 0) ? -v : v);
-        uint32_t qv = (uint32_t)(((uint64_t)(mag + qhalf[k]) * (uint64_t)qinv[k]) >> 32);
-        int16_t sv = (v < 0) ? (int16_t)(-(int32_t)qv) : (int16_t)qv;
-        qzz[k] = sv;
-        if (sv != 0) last_nz = k;
+    /* Keep coefficients contiguous; only the entropy coder needs zigzag order. */
+#if S9_JPEG_NEON && defined(__aarch64__)
+    uint8x16x4_t flags;
+    for (int k = 0; k < 64; k += 16) {
+        int16x8_t a = vcombine_s16(vmovn_s32(quantize_four(nat+k, qhalf+k, qinv+k)),
+                                   vmovn_s32(quantize_four(nat+k+4, qhalf+k+4, qinv+k+4)));
+        int16x8_t b = vcombine_s16(vmovn_s32(quantize_four(nat+k+8, qhalf+k+8, qinv+k+8)),
+                                   vmovn_s32(quantize_four(nat+k+12, qhalf+k+12, qinv+k+12)));
+        vst1q_s16(quant + k, a);
+        vst1q_s16(quant + k + 8, b);
+        flags.val[k / 16] = vcombine_u8(vmovn_u16(vtstq_s16(a, a)), vmovn_u16(vtstq_s16(b, b)));
     }
+    /* One bit per nonzero coefficient, so long zero runs cost no scalar scans. */
+    const uint8x8_t bits = {1, 2, 4, 8, 16, 32, 64, 128};
+    uint64_t nz = 0;
+    for (int k = 0; k < 64; k += 16) {
+        uint8x16_t z = vqtbl4q_u8(flags, vld1q_u8(k_zigzag + k));
+        nz |= (uint64_t)vaddv_u8(vand_u8(vget_low_u8(z), bits)) << k;
+        nz |= (uint64_t)vaddv_u8(vand_u8(vget_high_u8(z), bits)) << (k + 8);
+    }
+#else
+    uint64_t nz = 0;
+    for (int k = 0; k < 64; ++k) {
+        int i = k_zigzag[k];
+        int32_t v = nat[i];
+        uint32_t mag = (uint32_t)((v < 0) ? -v : v);
+        uint32_t qv = (uint32_t)(((uint64_t)(mag + qhalf[i]) * (uint64_t)qinv[i]) >> 32);
+        int16_t sv = (v < 0) ? (int16_t)(-(int32_t)qv) : (int16_t)qv;
+        quant[i] = sv;
+        if (sv != 0) nz |= UINT64_C(1) << k;
+    }
+#endif
 
-    int32_t diff = (int32_t)qzz[0] - e->dc_pred[comp_idx];
-    e->dc_pred[comp_idx] = qzz[0];
+    int32_t diff = (int32_t)quant[0] - e->dc_pred[comp_idx];
+    e->dc_pred[comp_idx] = quant[0];
     if (diff == 0) {
         enc_put_bits(e, dh->code[0], dh->size[0]);
     } else {
@@ -1654,23 +1699,26 @@ static S9_JPEG_NOINLINE void enc_block_8x8(jpeg_stream_enc_t *e, const uint8_t *
         enc_put_bits(e, ((uint32_t)dh->code[ssss] << ssss) | vbits, (int)dh->size[ssss] + ssss);
     }
 
-    int run = 0;
-    for (int k = 1; k <= last_nz; ++k) {
-        int32_t ac = qzz[k];
-        if (ac == 0) {
-            run++;
-        } else {
-            while (run >= 16) {
-                enc_put_bits(e, ah->code[0xF0], ah->size[0xF0]);
-                run -= 16;
-            }
-            uint32_t amag = (uint32_t)((ac < 0) ? -ac : ac);
-            int asz = bit_mag_len(amag);
-            uint8_t rs = (uint8_t)((run << 4) | asz);
-            uint32_t abits = ((ac < 0) ? (uint32_t)(ac - 1) : (uint32_t)ac) & ((1u << asz) - 1u);
-            enc_put_bits(e, ((uint32_t)ah->code[rs] << asz) | abits, (int)ah->size[rs] + asz);
-            run = 0;
+    int last_nz = 0;
+    for (nz &= ~UINT64_C(1); nz; nz &= nz - 1) {
+#if defined(__GNUC__) || defined(__clang__)
+        int k = __builtin_ctzll(nz);
+#else
+        int k = last_nz + 1;
+        while (!(nz & (UINT64_C(1) << k))) ++k;
+#endif
+        int run = k - last_nz - 1;
+        last_nz = k;
+        int32_t ac = quant[k_zigzag[k]];
+        while (run >= 16) {
+            enc_put_bits(e, ah->code[0xF0], ah->size[0xF0]);
+            run -= 16;
         }
+        uint32_t amag = (uint32_t)((ac < 0) ? -ac : ac);
+        int asz = bit_mag_len(amag);
+        uint8_t rs = (uint8_t)((run << 4) | asz);
+        uint32_t abits = ((ac < 0) ? (uint32_t)(ac - 1) : (uint32_t)ac) & ((1u << asz) - 1u);
+        enc_put_bits(e, ((uint32_t)ah->code[rs] << asz) | abits, (int)ah->size[rs] + asz);
     }
     if (last_nz < 63) {
         enc_put_bits(e, ah->code[0x00], ah->size[0x00]);
@@ -1688,10 +1736,11 @@ static void jpeg_enc_init_tables(jpeg_stream_enc_t *e, uint8_t quality) {
         if (cq < 1u) cq = 1u; else if (cq > 255u) cq = 255u;
         e->qt_zz[0][k] = (uint16_t)lq;
         e->qt_zz[1][k] = (uint16_t)cq;
-        e->qt_half[0][k] = (uint16_t)(lq >> 1);
-        e->qt_half[1][k] = (uint16_t)(cq >> 1);
-        e->qt_inv32[0][k] = (lq == 1u) ? 0xFFFFFFFFu : (uint32_t)(((1ull << 32) + (uint64_t)lq - 1ull) / (uint64_t)lq);
-        e->qt_inv32[1][k] = (cq == 1u) ? 0xFFFFFFFFu : (uint32_t)(((1ull << 32) + (uint64_t)cq - 1ull) / (uint64_t)cq);
+        int i = k_zigzag[k];
+        e->qt_half[0][i] = (uint16_t)(lq >> 1);
+        e->qt_half[1][i] = (uint16_t)(cq >> 1);
+        e->qt_inv32[0][i] = (lq == 1u) ? 0xFFFFFFFFu : (uint32_t)(((1ull << 32) + (uint64_t)lq - 1ull) / (uint64_t)lq);
+        e->qt_inv32[1][i] = (cq == 1u) ? 0xFFFFFFFFu : (uint32_t)(((1ull << 32) + (uint64_t)cq - 1ull) / (uint64_t)cq);
     }
 
     build_huff_enc(&e->dc_enc[0], k_bits_dc_lum, k_val_dc_lum, sizeof(k_val_dc_lum));
@@ -1970,7 +2019,7 @@ static int decode_small_jpeg_rgb(s9_io_t *io, int64_t off, int64_t len,
     }
     yuv422_strip8_t st = { sbuf, pw };
     for (uint32_t mr = 0u; mr < dec->mcu_rows; ++mr) {
-        rc = jpeg_dec_read_strip8(dec, &st);
+        rc = jpeg_dec_read_strip8(dec, &st, NULL);
         if (rc != S9_OK) break;
         for (uint32_t r = 0u; r < 8u && mr * 8u + r < h; ++r) {
             const uint8_t *yp  = strip_y(&st, r);
@@ -3158,6 +3207,26 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8(const yuv422_strip8_t s[3],
     }
 }
 
+/* Keep one reconstructed MCU on both sides for the contrast filter's halo. */
+static void mark_unused_mcus(const coarse_mertens_field_t *coarse, uint32_t w, uint32_t h,
+                             uint32_t mr, uint8_t *skip) {
+    uint32_t top = mr * 8u, bottom = top + 8u < h ? top + 8u : h - 1u;
+    uint32_t cols = (w + 15u) / 16u;
+    uint32_t weights[3], run = 0;
+    for (uint32_t i = 0; i <= cols; ++i) {
+        uint32_t x = i == cols ? w - 1u : i * 16u;
+        if (sample_coarse_weights(coarse, x, top, w, h, weights) == 255u &&
+            sample_coarse_weights(coarse, x, bottom, w, h, weights) == 255u) {
+            if (++run >= 4u) {
+                uint32_t mc = i - 2u;
+                skip[mc >> 3] |= (uint8_t)(1u << (mc & 7u));
+            }
+        } else {
+            run = 0;
+        }
+    }
+}
+
 static S9_JPEG_NOINLINE int decode_aligned_strip_row(aligned_dec_stream_t streams[3],
                                                      const int32_t rem_ys[3],
                                                      int32_t loaded_mcu[3],
@@ -3166,8 +3235,11 @@ static S9_JPEG_NOINLINE int decode_aligned_strip_row(aligned_dec_stream_t stream
                                                      uint8_t *const prev_buf[3],
                                                      uint32_t pw,
                                                      int32_t mcu_rows,
-                                                     int32_t mr) {
+                                                     int32_t mr,
+                                                     const coarse_mertens_field_t *coarse) {
     int rc = S9_OK;
+    uint8_t skip[64] = {0};
+    bool marked = false;
     for (int k = 0; k < 3; ++k) {
         int32_t target_y = mr * 8 + streams[k].dy;
         int32_t m0 = (target_y >= 0) ? (target_y >> 3) : -(((-target_y) + 7) >> 3);
@@ -3183,7 +3255,15 @@ static S9_JPEG_NOINLINE int decode_aligned_strip_row(aligned_dec_stream_t stream
                 }
             } else {
                 while (loaded_mcu[k] < c0) {
-                    rc = jpeg_dec_read_strip8(&streams[k].dec, &ast);
+                    jpeg_stream_dec_t *d = &streams[k].dec;
+                    bool selective = k != 0 && streams[0].dx == 0 && streams[k].dx == 0 &&
+                                     streams[k].dy == 0 && coarse && coarse->motion &&
+                                     d->max_h == 2 && d->max_v == 1 && d->mcu_cols <= 8u * sizeof(skip);
+                    if (selective && !marked) {
+                        mark_unused_mcus(coarse, d->width, d->height, (uint32_t)mr, skip);
+                        marked = true;
+                    }
+                    rc = jpeg_dec_read_strip8(d, &ast, selective ? skip : NULL);
                     if (rc != S9_OK) break;
                     loaded_mcu[k] += 1;
                 }
@@ -3196,7 +3276,7 @@ static S9_JPEG_NOINLINE int decode_aligned_strip_row(aligned_dec_stream_t stream
             uint8_t *ccr_base = ccb_base + top_n * (pw >> 1);
 
             while (loaded_mcu[k] < c0) {
-                rc = jpeg_dec_read_strip8(&streams[k].dec, &ast);
+                rc = jpeg_dec_read_strip8(&streams[k].dec, &ast, NULL);
                 if (rc != S9_OK) break;
                 loaded_mcu[k] += 1;
                 if (loaded_mcu[k] == c0) {
@@ -3218,7 +3298,7 @@ static S9_JPEG_NOINLINE int decode_aligned_strip_row(aligned_dec_stream_t stream
                 }
             } else {
                 if (loaded_mcu[k] < c1) {
-                    rc = jpeg_dec_read_strip8(&streams[k].dec, &ast);
+                    rc = jpeg_dec_read_strip8(&streams[k].dec, &ast, NULL);
                     if (rc != S9_OK) break;
                     loaded_mcu[k] = c1;
                 }
@@ -3572,7 +3652,7 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
 
             /* Decode mr = 0 into slot 0 BEFORE spawning so Core 1 has immediate work on wakeup! */
             rc = decode_aligned_strip_row(streams, rem_ys, loaded_mcu, carry_buf,
-                                          pipe->pp_buf[0], NULL, pw, mcu_rows, 0);
+                                          pipe->pp_buf[0], NULL, pw, mcu_rows, 0, coarse);
             if (rc == S9_OK) {
                 s9_jpg_store_rel(&pipe->produced_mr, 0);
                 if (smp_opt->spawn_helper(smp_opt->exec_ctx, jpeg_smp_consumer_worker, pipe) == 0 &&
@@ -3581,12 +3661,13 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
                     ran_dual_core = true;
                     workers_used = 2u;
                     for (int32_t mr = 1; mr < mcu_rows; ++mr) {
-                        while (mr - s9_jpg_load_acq(&pipe->consumed_mr) >= 2) {
+                        /* Only mr-2 shares this slot. Let mr-1 encode while we decode mr. */
+                        while (s9_jpg_load_acq(&pipe->consumed_mr) < mr - 2) {
                             s9_jpg_cpu_relax();
                         }
                         rc = decode_aligned_strip_row(streams, rem_ys, loaded_mcu, carry_buf,
                                                       pipe->pp_buf[mr & 1], pipe->pp_buf[(mr - 1) & 1],
-                                                      pw, mcu_rows, mr);
+                                                      pw, mcu_rows, mr, coarse);
                         if (rc != S9_OK) {
                             s9_jpg_store_rel(&pipe->stop_at_mr, mr);
                             break;
@@ -3609,7 +3690,7 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
                     }
                     for (int32_t mr = 1; mr < mcu_rows; ++mr) {
                         rc = decode_aligned_strip_row(streams, rem_ys, loaded_mcu, carry_buf,
-                                                      aligned_buf, aligned_buf, pw, mcu_rows, mr);
+                                                      aligned_buf, aligned_buf, pw, mcu_rows, mr, coarse);
                         if (rc != S9_OK) break;
                         fuse_and_encode_strip_row(aligned_buf, dxs, pw, w, h, mcu_cols, mr,
                                                   deghost_thr, coarse, luts, enc);
@@ -3629,7 +3710,7 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
     if (!ran_dual_core && rc == S9_OK) {
         for (int32_t mr = 0; mr < mcu_rows; ++mr) {
             rc = decode_aligned_strip_row(streams, rem_ys, loaded_mcu, carry_buf,
-                                          aligned_buf, aligned_buf, pw, mcu_rows, mr);
+                                          aligned_buf, aligned_buf, pw, mcu_rows, mr, coarse);
             if (rc != S9_OK) break;
             fuse_and_encode_strip_row(aligned_buf, dxs, pw, w, h, mcu_cols, mr,
                                       deghost_thr, coarse, luts, enc);

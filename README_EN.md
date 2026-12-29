@@ -205,6 +205,8 @@ python tests/bench_hdr.py
 
 The benchmark uses pre-aligned synthetic frames with alignment disabled. `kernel` estimates instructions in the three-frame NEON kernel; `job` includes self-test, codecs and simulated I/O. Compare builds made with the same toolchain. Small frames amplify setup costs; instruction counts are not camera timings.
 
+The JPEG benchmark also checks that decoding the next row starts before the first row finishes encoding and that single- and dual-core outputs match byte for byte. For unshifted 4:2:2 auxiliary frames, the decoder reads entropy codes without reconstructing pixels inside fully reference-only regions, retaining neighboring blocks for the contrast filter.
+
 ---
 
 ## 📄 License
