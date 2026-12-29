@@ -374,10 +374,15 @@ static __attribute__((noinline)) void fuse_active_span_neon_3f(const s9_fuse_par
         float32x4_t r_e   = vmulq_f32(r_lin, v_ig_r);
         float32x4_t r_var = vaddq_f32(r_pos, v_ref_rvar);
 
-        float32x4_t rt  = vminq_f32(vmaxq_f32(vmulq_f32(vsubq_f32(r_u, v_sat_s), v_inv_sat), v_zero), v_one);
-        float32x4_t rt2 = vmulq_f32(rt, rt);
-        float32x4_t r_wsat = vsubq_f32(v_one, vmulq_f32(rt2, vsubq_f32(v_three, vmulq_f32(v_two, rt))));
-        float32x4_t v_sum_w  = fast_wdivq_f32(vmulq_f32(r_wsat, v_gsq_r), r_var);
+        float32x4_t v_sum_w;
+        if (vmaxvq_f32(r_u) <= p->sat_start) {
+            v_sum_w = fast_wdivq_f32(v_gsq_r, r_var);
+        } else {
+            float32x4_t rt  = vminq_f32(vmaxq_f32(vmulq_f32(vsubq_f32(r_u, v_sat_s), v_inv_sat), v_zero), v_one);
+            float32x4_t rt2 = vmulq_f32(rt, rt);
+            float32x4_t r_wsat = vsubq_f32(v_one, vmulq_f32(rt2, vsubq_f32(v_three, vmulq_f32(v_two, rt))));
+            v_sum_w = fast_wdivq_f32(vmulq_f32(r_wsat, v_gsq_r), r_var);
+        }
         float32x4_t v_sum_we = vmulq_f32(v_sum_w, r_e);
         uint32x4_t v_has_anchor = vcltq_f32(r_u, v_sat_s);
         uint32x4_t v_dg_hit = vdupq_n_u32(0u);
@@ -388,11 +393,14 @@ static __attribute__((noinline)) void fuse_active_span_neon_3f(const s9_fuse_par
             float32x4_t pos_ = vmaxq_f32(lin_, v_zero); \
             float32x4_t u_   = vmulq_f32(pos_, (VISP)); \
             float32x4_t e_   = vmulq_f32(lin_, (VIG)); \
-            float32x4_t t_   = vminq_f32(vmaxq_f32(vmulq_f32(vsubq_f32(u_, v_sat_s), v_inv_sat), v_zero), v_one); \
-            float32x4_t t2_  = vmulq_f32(t_, t_); \
-            float32x4_t ws_  = vsubq_f32(v_one, vmulq_f32(t2_, vsubq_f32(v_three, vmulq_f32(v_two, t_)))); \
+            float32x4_t w_num_ = (VGSQ); \
+            if (vmaxvq_f32(u_) > p->sat_start) { \
+                float32x4_t t_  = vminq_f32(vmaxq_f32(vmulq_f32(vsubq_f32(u_, v_sat_s), v_inv_sat), v_zero), v_one); \
+                float32x4_t t2_ = vmulq_f32(t_, t_); \
+                float32x4_t ws_ = vsubq_f32(v_one, vmulq_f32(t2_, vsubq_f32(v_three, vmulq_f32(v_two, t_)))); \
+                w_num_ = vmulq_f32(w_num_, ws_); \
+            } \
             float32x4_t rv_  = vaddq_f32(pos_, (VRVAR)); \
-            float32x4_t wg_  = v_one; \
             if (do_dg) { \
                 float32x4_t v_diff = vabdq_f32(e_, r_e); \
                 float32x4_t v_maxm = vmaxq_f32(vmaxq_f32(r_e, v_zero), vmaxq_f32(e_, v_zero)); \
@@ -402,10 +410,13 @@ static __attribute__((noinline)) void fuse_active_span_neon_3f(const s9_fuse_par
                 uint32x4_t v_sus = vandq_u32(v_has_anchor, \
                                              vcgtq_f32(vmulq_f32(v_rem, v_rem), vmulq_f32(v_dg_sig2, v_vsum))); \
                 if (vmaxvq_u32(v_sus) != 0u) { \
-                    wg_ = motion_weight(p, v_diff, v_magt, v_vsum, v_sus, &v_dg_hit); \
+                    float32x4_t wg_ = motion_weight(p, v_diff, v_magt, v_vsum, v_sus, &v_dg_hit); \
+                    /* Couple horizontal Bayer pair (c0, c1) so R/G & G/B reject ghosts uniformly */ \
+                    wg_ = vminq_f32(wg_, vrev64q_f32(wg_)); \
+                    w_num_ = vmulq_f32(w_num_, wg_); \
                 } \
             } \
-            float32x4_t w_ = fast_wdivq_f32(vmulq_f32(vmulq_f32(ws_, wg_), (VGSQ)), rv_); \
+            float32x4_t w_ = fast_wdivq_f32(w_num_, rv_); \
             v_sum_w  = vaddq_f32(v_sum_w, w_); \
             v_sum_we = vmlaq_f32(v_sum_we, w_, e_); \
         } while (0)
@@ -1605,6 +1616,9 @@ int s9_hdr_fuse_streams(s9_io_t *inputs, size_t frame_count,
 
     if (cfg.progress_cb) {
         cfg.progress_cb(cfg.progress_ctx, "ALIGN", 0u, (uint32_t)frame_count);
+    }
+    if (cfg.fast_fuse) {
+        cfg.align.fast_mode = true;
     }
     rc = s9_align_estimate(readers, frame_count, ref_idx, gains, &cfg.align, a, params->offsets);
     if (rc != S9_OK) goto cleanup_params;

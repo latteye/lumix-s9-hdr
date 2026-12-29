@@ -88,6 +88,9 @@ typedef struct s9_fuse_config {
 
     /* Optional dual-core SMP co-worker (Core 0: V8 decode; Core 1: NEON fuse + V8 encode). */
     const s9_smp_exec_t *smp_opt;
+
+    /* Opt-in aggressive fast synthesis mode (default false). */
+    bool fast_fuse;
 } s9_fuse_config_t;
 
 typedef struct s9_fuse_stats {

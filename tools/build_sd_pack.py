@@ -3,7 +3,7 @@
 Build & package DC-S9 FW 0210 SD-card autostart pack (wlxz-v/latent-venus State 8):
   - sd_root/S9HDR.DAT : Freestanding AArch64 Cortex-A53 resident payload @ 0x11E5B6000
   - sd_root/S9AUTO.BIN: S9C1 <= 2016 B PIC loader with 6 FW 0210 anchors + FNV-1a32 guard
-  - sd_root/S9HDR.CFG : Safe default configuration (MODE=CHECK; optional MODE=FUSE)
+  - sd_root/S9HDR.CFG : Safe default configuration (MODE=MENU; HDR_MODE=OFF)
   - sd_root/build_manifest.json : SHA-256, FNV-1a32, sizes, and memory bounds
 """
 
@@ -142,10 +142,19 @@ def compile_s9hdr_dat(zig: str) -> tuple[bytes, dict]:
         f"-I{REPO_ROOT / 'platform' / 'venus' / 'freestanding_inc'}",
     ]
 
+    cold_size_sources = {
+        "s9_venus_main.c",
+        "s9_hdr_menu.c",
+        "s9_venus_io.c",
+        "rw2_parser.c",
+        "io_stdio.c",
+    }
+
     objs = []
     for src in sources:
         obj = BUILD_DIR / (src.stem + ".o")
-        cmd = [zig, "cc"] + common_flags
+        opt_flag = "-Os" if src.name in cold_size_sources else "-O2"
+        cmd = [zig, "cc", opt_flag] + [f for f in common_flags if f != "-O2"]
         if src.suffix == ".c":
             cmd += ["-std=c11"]
         cmd += ["-c", str(src), "-o", str(obj)]

@@ -90,6 +90,30 @@ def main():
     assert skipped > 0
     print(f"dual JPEG: overlapping rows, {skipped} skipped blocks, identical bytes")
 
+    # Compare Default Core vs Fast Fuse (FAST_FUSE=1) instruction counts on 160x112 3-frame JPEG!
+    for label, ff in [("default", 0), ("fast_fuse", 1)]:
+        emu = prepare_jpeg_job(body, dat, frames,
+                               f"ALIGN_MODE=OFF\r\nDEGHOST_LEVEL=1\r\nFAST_FUSE={ff}\r\n".encode())
+        total_insns = fuse_insns = 0
+        f_sym_name = " fuse_mcu_16x8_neon_fast" if ff else " fuse_mcu_16x8_neon_interior"
+        fsym, = (line.split() for line in lines.splitlines() if line.endswith(f_sym_name))
+        f_start = int(fsym[0], 16)
+        f_end = f_start + int(fsym[2], 16)
+
+        def count_jpg(mu, address, size, data):
+            nonlocal total_insns, fuse_insns
+            total_insns += size // 4
+            if f_start <= address < f_end:
+                fuse_insns += size // 4
+
+        emu.mu.hook_add(UC_HOOK_BLOCK, count_jpg)
+        emu.run_call(emu.posted_jobs.pop(0), count=100_000_000)
+        log = emu.vfs[r"A:\S9HDR.TXT"].decode("ascii")
+        assert "STATUS=OK" in log and f"FAST_FUSE={ff}" in log and fuse_insns > 0, log
+        out_jpg = emu.vfs[r"A:\DCIM\102_PANA\P1020203.JPG"]
+        assert out_jpg[:2] == b"\xff\xd8" and out_jpg[-2:] == b"\xff\xd9"
+        print(f"jpeg {label:9} fuse_kernel={fuse_insns:7} job={total_insns:8} bytes={len(out_jpg)}")
+
 
 if __name__ == "__main__":
     main()

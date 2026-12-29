@@ -13,8 +13,8 @@
 extern "C" {
 #endif
 
-/* LUMIX S5M2 / G100D style in-camera Shooting Menu > HDR (2-page, 10 items) */
-#define S9_HDR_MENU_ITEM_COUNT 10U
+/* LUMIX S5M2 / G100D style in-camera Shooting Menu > HDR (2-page, 12 items) */
+#define S9_HDR_MENU_ITEM_COUNT 12U
 
 typedef enum s9_hdr_mode {
     S9_HDR_MODE_OFF  = 0,
@@ -62,7 +62,7 @@ typedef enum s9_hdr_busy_state {
 } s9_hdr_busy_state_t;
 
 typedef struct s9_hdr_cfg {
-    uint8_t mode;            /* s9_hdr_mode_t (default: S9_HDR_MODE_OFF for safe v0.1.0 opt-in) */
+    uint8_t mode;            /* s9_hdr_mode_t (default: S9_HDR_MODE_OFF for safe opt-in) */
     uint8_t ev_step;         /* s9_hdr_ev_step_t (default: S9_HDR_EV_AUTO) */
     uint8_t auto_aeb;        /* 1 = link HDR ON/OFF to 3-shot AEB, 0 = Off (default) */
     uint8_t align_pref;      /* s9_hdr_align_pref_t (default: S9_HDR_ALIGN_BLOCK) */
@@ -72,12 +72,14 @@ typedef struct s9_hdr_cfg {
     uint8_t deghost_level;   /* 0=Off, 1=Normal (default), 2=Strong */
     uint8_t shoulder_pct;    /* 35..90 (default: 65 -> 0.65) */
     uint8_t wake_key;        /* s9_hdr_wake_key_t (default: S9_WAKE_DEL_Q) */
+    uint8_t fast_fuse;       /* 0 = Standard full-quality core (default), 1 = Fast synthesis */
+    uint8_t ultra_hdr;       /* 0 = Standard SDR JPEG (default), 1 = Ultra HDR ISO 21496-1 Gain Map */
 } s9_hdr_cfg_t;
 
 typedef struct s9_hdr_menu_state {
     s9_hdr_cfg_t cfg;
     bool menu_open;
-    uint8_t cursor;           /* 0..9 */
+    uint8_t cursor;           /* 0..11 */
     bool dirty;               /* true when cfg changed and should be saved to A:\S9HDR.CFG */
     uint8_t cfg_save_failed;  /* 1 when writing A:\S9HDR.CFG failed (e.g. write-protected SD) */
     bool fuse_now_requested;  /* latched true when user selects [FUSE LAST 3 SHOTS] + SET */
@@ -146,7 +148,7 @@ int s9_hdr_plan_burst_cleanup(const char *const *rw2_paths,
                               s9_burst_cleanup_plan_t *out_plan);
 
 /*
- * Render HUD badge + optional S5M2/G100D 7-item Shooting Menu > HDR onto a
+ * Render HUD badge + optional 12-item Shooting Menu > HDR onto a
  * 960x640 ARGB8888 Layer 0 framebuffer. Zero heap allocation, zero external
  * font or stdio dependencies.
  */

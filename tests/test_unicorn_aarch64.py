@@ -1367,8 +1367,9 @@ def test_scenario_7_pure_jpg_hud_and_ram_stage(s9auto_body: bytes, dat: bytes) -
 
     txt = emu.vfs["A:\\S9HDR.TXT"].decode("ascii")
     assert "MODE=FUSE_JPG_ONLY" in txt and "RAM_STAGE=YES" in txt and "STATUS=OK" in txt, txt
+    assert "JPG_PRELOAD=3" in txt and "REN_FB=0" in txt, txt
     assert hud_refreshes[0] >= 4, f"HUD froze after DISP_GATE_0 flip (refreshes={hud_refreshes[0]})!"
-    assert "A:\\S9HDR_J.TMP" not in emu.vfs, "RAM staging should avoid S9HDR_J.TMP completely!"
+    assert "A:\\S9HDR_J.TMP" not in emu.vfs and "A:\\DCIM\\102_PANA\\S9HDR_J.TMP" not in emu.vfs, "S9HDR_J.TMP must not remain!"
     assert "A:\\S9HDR.TMP" not in emu.vfs, "RAM staging should avoid S9HDR.TMP completely!"
     assert "A:\\DCIM\\102_PANA\\P1020201_EV1.JPG" not in emu.vfs, "SAVE_ORIGINALS=0 must not create _EV1 copies"
     for n in (1, 2):
@@ -1463,8 +1464,9 @@ def test_scenario_8_raw14_dual_core_and_split_hud(s9auto_body: bytes, dat: bytes
     assert len(emu.posted_jobs) == 1
 
     # Capture split RW2 HDR (bar_y=40) + JPG HDR (bar_y=72) progress bars on OSD_REFRESH_ADDR!
+    # JPG runs first (so RW2 can reuse its static-locked alignment shifts), so JPG turns green while RW2 is amber!
     saw_dual_bars = [False]
-    saw_rw2_green_jpg_amber = [False]
+    saw_jpg_green_rw2_amber = [False]
 
     def _hud_spy(mu, addr, size, _):
         if emu.osd_enabled and emu.osd_fb_va:
@@ -1473,8 +1475,8 @@ def test_scenario_8_raw14_dual_core_and_split_hud(s9auto_body: bytes, dat: bytes
             px_jpg = struct.unpack("<I", mu.mem_read(emu.osd_fb_va + (72 * 960 + 750) * 4, 4))[0]
             if (px_rw2 >> 24) == 0xFF and (px_jpg >> 24) == 0xFF:
                 saw_dual_bars[0] = True
-            if px_rw2 == 0xFF63B428 and px_jpg == 0xFF00A9F2:
-                saw_rw2_green_jpg_amber[0] = True
+            if px_jpg == 0xFF63B428 and px_rw2 == 0xFF00A9F2:
+                saw_jpg_green_rw2_amber[0] = True
 
     emu.mu.hook_add(UC_HOOK_CODE, _hud_spy, begin=OSD_REFRESH_ADDR, end=OSD_REFRESH_ADDR)
     emu.run_dual_core_job(emu.posted_jobs.pop(0))
@@ -1487,14 +1489,16 @@ def test_scenario_8_raw14_dual_core_and_split_hud(s9auto_body: bytes, dat: bytes
         assert f"A:\\DCIM\\102_PANA\\P102030{n}.JPG" not in emu.vfs
         assert f"A:\\DCIM\\102_PANA\\P102030{n}.RW2" not in emu.vfs
         assert f"P102030{n}" not in emu.ldb_records
-    assert "A:\\S9HDR_O.TMP" not in emu.vfs, "S9HDR_O.TMP must be renamed/deleted cleanly!"
+    assert "A:\\S9HDR_O.TMP" not in emu.vfs and "A:\\DCIM\\102_PANA\\S9HDR_O.TMP" not in emu.vfs, "S9HDR_O.TMP must be renamed/deleted cleanly!"
+    assert "A:\\S9HDR_J.TMP" not in emu.vfs and "A:\\DCIM\\102_PANA\\S9HDR_J.TMP" not in emu.vfs, "S9HDR_J.TMP must be renamed/deleted cleanly!"
+    assert "JPG_PRELOAD=3" in txt and "REN_FB=0" in txt, txt
     assert emu.ldb_records.get("P1020303") == {"JPG", "RW2"}
     assert emu.dcf_commits >= 1 and not emu.dcf_sem_locked
     assert "RAW14_CFG=1 RAW14_HW=2" in txt, f"Expected RAW14_HW=2 in:\n{txt}"
     assert "SMP_JPG=2" in txt and "SMP_RW2=2" in txt, f"Expected both SMP_RW2=2 & SMP_RW2=2 in:\n{txt}"
     assert emu.core1_sd_calls == 0, f"Core 1 MUST perform 0 RTOS SD calls (got {emu.core1_sd_calls})!"
     assert saw_dual_bars[0], "Dual RW2 HDR + JPG HDR progress bars were not rendered on OSD Layer 0!"
-    assert saw_rw2_green_jpg_amber[0], "Expected RW2 HDR=100% green while JPG HDR=amber in progress!"
+    assert saw_jpg_green_rw2_amber[0], "Expected JPG HDR=100% green while RW2 HDR=amber in progress!"
     assert emu.stack_used_bytes() < 4096 and emu.core1_stack_used_bytes() < 4096
 
     # Close HUD via 4 post-fusion 1 Hz ticks and verify ALL 96 rows (including lower JPG bar at y=72) are cleared!
@@ -1749,8 +1753,8 @@ def test_scenario_10_p0_p1_data_safety_suite(s9auto_body: bytes, dat: bytes) -> 
         orig_507_509[rk], orig_507_509[jk] = rb, jb
         emu._register_ldb_if_dcim(rk)
         emu._register_ldb_if_dcim(jk)
-    # Force Phase 3 commit of S9HDR_J.TMP -> P1020509.JPG to fail on BOTH rename and copy-write (simulating full SD!):
-    emu.fail_renames.add("A:\\S9HDR_J.TMP")
+    # Force Phase 3 commit of same-dir S9HDR_J.TMP -> P1020509.JPG to fail on BOTH rename and copy-write (simulating full SD!):
+    emu.fail_renames.add("A:\\DCIM\\102_PANA\\S9HDR_J.TMP")
     emu.fail_writes.add("A:\\DCIM\\102_PANA\\P1020509.JPG")
     for _ in range(3):
         emu.run_call(IMU_HOOK_ADDR)

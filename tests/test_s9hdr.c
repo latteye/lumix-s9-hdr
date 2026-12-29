@@ -478,6 +478,14 @@ static void test_alignment_block_and_gyro(void) {
     CHECK(stats.offsets[1].dx == true_dx && stats.offsets[1].dy == true_dy, "block-match exact (+4, -2) recovery");
     CHECK((stats.offsets[1].dx & 1) == 0 && (stats.offsets[1].dy & 1) == 0, "Bayer-even offset");
 
+    /* Fast-fuse RAW alignment (auto-enables align.fast_mode) recovers exact (+4, -2) */
+    s9_io_mem_destroy(&out_mem);
+    CHECK(s9_io_mem_open_write(&out_mem, NULL, 32768, &out_io) == S9_OK, "out mem fast align");
+    cfg.fast_fuse = true;
+    CHECK(s9_hdr_fuse_streams(in_ios, 2, &out_io, &cfg, NULL, &stats) == S9_OK, "fuse with fast_fuse block align");
+    CHECK(stats.offsets[1].dx == true_dx && stats.offsets[1].dy == true_dy, "fast_fuse block-match exact (+4, -2) recovery");
+    cfg.fast_fuse = false;
+
     /* Verify gyro hint snapping enforces even Bayer pitch */
     CHECK(s9_align_snap_even(5) == 6, "snap odd positive");
     CHECK(s9_align_snap_even(-3) == -4, "snap odd negative");
@@ -1468,11 +1476,44 @@ static void test_venus_fw0210_platform_and_menu(void) {
     CHECK(strcmp(plan.kept_lut_jpg_path, jpgs[0]) == 0, "keeps ref 0 EV LUT JPG");
     CHECK(plan.delete_count == 4u, "deletes 4 intermediate bracket files (2 RW2 + 2 JPG)");
 
-    /* OSD Layer 0 ABGR8888 render smoke check + 10-row 2-page S5M2 menu + Auto-AEB */
+    /* OSD Layer 0 ABGR8888 render smoke check + 12-row 2-page S5M2 menu + Auto-AEB + Fast Fuse + Ultra HDR */
     mst.menu_open = true;
     mst.auto_triggered = true;
     mst.cursor = 0U;
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_UP) && mst.cursor == 9U, "10-row 2-page HDR menu wraps 0 -> 9");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_UP) && mst.cursor == 11U, "12-row 2-page HDR menu wraps 0 -> 11");
+    /* Row 10 (ULTRA HDR): defaults OFF, toggles ON/OFF, persists in binary cfg */
+    mst.cursor = 10U;
+    CHECK(mst.cfg.ultra_hdr == 0U, "ultra_hdr defaults OFF");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && mst.cfg.ultra_hdr == 1U, "ultra_hdr toggles ON");
+    {
+        s9_mem_io_state_t umem;
+        s9_io_t uio;
+        CHECK(s9_io_mem_open_write(&umem, s9_alloc_default(), 64, &uio) == S9_OK, "open ultra_hdr cfg mem");
+        CHECK(s9_hdr_cfg_save(&uio, &mst.cfg) == S9_OK, "save ultra_hdr=1 cfg");
+        s9_hdr_cfg_t uload;
+        s9_hdr_cfg_default(&uload);
+        CHECK(s9_hdr_cfg_load(&uio, &uload) == S9_OK && uload.ultra_hdr == 1U, "load ultra_hdr=1 persisted");
+        s9_io_mem_destroy(&umem);
+    }
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && mst.cfg.ultra_hdr == 0U, "ultra_hdr toggles back OFF");
+    /* Row 9 (FAST FUSE / 极速合成): defaults OFF, toggles ON/OFF, persists in binary cfg, wires fuse config */
+    mst.cursor = 9U;
+    CHECK(mst.cfg.fast_fuse == 0U, "fast_fuse defaults OFF");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && mst.cfg.fast_fuse == 1U, "fast_fuse toggles ON");
+    {
+        s9_fuse_config_t fcfg_fast;
+        s9_hdr_cfg_to_fuse_config(&mst.cfg, &fcfg_fast);
+        CHECK(fcfg_fast.fast_fuse && fcfg_fast.align.fast_mode, "fast_fuse wires fuse_config & align.fast_mode");
+        s9_mem_io_state_t fmem;
+        s9_io_t fio;
+        CHECK(s9_io_mem_open_write(&fmem, s9_alloc_default(), 64, &fio) == S9_OK, "open fast_fuse cfg mem");
+        CHECK(s9_hdr_cfg_save(&fio, &mst.cfg) == S9_OK, "save fast_fuse=1 cfg");
+        s9_hdr_cfg_t fload;
+        s9_hdr_cfg_default(&fload);
+        CHECK(s9_hdr_cfg_load(&fio, &fload) == S9_OK && fload.fast_fuse == 1U, "load fast_fuse=1 persisted");
+        s9_io_mem_destroy(&fmem);
+    }
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && mst.cfg.fast_fuse == 0U, "fast_fuse toggles back OFF");
     /* Row 2 (AUTO AEB LINK): conservative default OFF; SET latches calibration & enables auto_aeb */
     mst.cursor = 2U;
     CHECK(mst.cfg.auto_aeb == 0U, "auto_aeb defaults OFF in v0.1.0");
@@ -1742,6 +1783,85 @@ static void test_jpeg_fine_align_and_smp(void) {
     CHECK(tr3.current_bytes == 0u && tr3.peak_bytes < 464u * 1024u,
           "Worst-case dy=(+1,+1) stays strictly under 464 KiB heap");
     s9_io_mem_destroy(&out3);
+
+    /* Fast Fuse (fast_fuse=true) single-core vs 2-core SMP bit-exactness + verbatim MPF2 copy */
+    s9_mem_io_state_t out_f1, out_f2;
+    s9_io_t oio_f1, oio_f2;
+    CHECK(s9_io_mem_open_write(&out_f1, s9_alloc_default(), 8u * 1024u * 1024u, &oio_f1) == S9_OK, "open out_f1");
+    CHECK(s9_io_mem_open_write(&out_f2, s9_alloc_default(), 8u * 1024u * 1024u, &oio_f2) == S9_OK, "open out_f2");
+    s9_alloc_tracker_t tr_f;
+    s9_alloc_t ta_f;
+    s9_alloc_tracker_init(&tr_f, s9_alloc_default(), &ta_f);
+    s9_jpeg_fuse_cfg_t jcfg_f1 = jcfg1;
+    jcfg_f1.fast_fuse = true;
+    s9_jpeg_fuse_cfg_t jcfg_f2 = jcfg2;
+    jcfg_f2.fast_fuse = true;
+    s9_jpeg_fuse_stats_t st_f1, st_f2;
+    CHECK(s9_jpeg_fuse_streams(jio1, &oio_f1, &jcfg_f1, s9_alloc_default(), &st_f1) == S9_OK, "1-core fast_fuse JPG");
+    CHECK(s9_jpeg_fuse_streams(jio2, &oio_f2, &jcfg_f2, &ta_f, &st_f2) == S9_OK, "2-core SMP fast_fuse JPG");
+    CHECK(st_f2.smp_workers_used == 2u && st_f2.mpf_preview_bytes > 0u, "fast_fuse SMP + verbatim MPF2 copy");
+    CHECK(tr_f.current_bytes == 0u && tr_f.peak_bytes < 464u * 1024u, "fast_fuse SMP peak heap < 464 KiB");
+    CHECK(out_f1.size == out_f2.size && memcmp(out_f1.data, out_f2.data, out_f1.size) == 0,
+          "fast_fuse 2-core SMP JPEG is 100% BIT-IDENTICAL to 1-core!");
+    printf("  -> fast_fuse 2-core SMP shifts: f1=(%d,%d) f2=(%d,%d) | primary=%u B | peak_heap=%zu B\n",
+           st_f2.shifts[1].dx, st_f2.shifts[1].dy, st_f2.shifts[2].dx, st_f2.shifts[2].dy,
+           st_f2.primary_bytes, tr_f.peak_bytes);
+    s9_io_mem_destroy(&out_f1);
+    s9_io_mem_destroy(&out_f2);
+
+    /* Ultra HDR (ISO/IEC 21496-1 + GContainer XMP + 3-entry MPF + 1/8-res Gain Map) */
+    {
+        s9_mem_io_state_t out_u1, out_u2;
+        s9_io_t oio_u1, oio_u2;
+        CHECK(s9_io_mem_open_write(&out_u1, s9_alloc_default(), 8u * 1024u * 1024u, &oio_u1) == S9_OK, "open out_u1");
+        CHECK(s9_io_mem_open_write(&out_u2, s9_alloc_default(), 8u * 1024u * 1024u, &oio_u2) == S9_OK, "open out_u2");
+        s9_alloc_tracker_t tr_u;
+        s9_alloc_t ta_u;
+        s9_alloc_tracker_init(&tr_u, s9_alloc_default(), &ta_u);
+        s9_jpeg_fuse_cfg_t jcfg_u1 = jcfg1;
+        jcfg_u1.ultra_hdr = true;
+        s9_jpeg_fuse_cfg_t jcfg_u2 = jcfg2;
+        jcfg_u2.ultra_hdr = true;
+        s9_jpeg_fuse_stats_t st_u1, st_u2;
+        CHECK(s9_jpeg_fuse_streams(jio1, &oio_u1, &jcfg_u1, s9_alloc_default(), &st_u1) == S9_OK, "1-core Ultra HDR JPG");
+        CHECK(s9_jpeg_fuse_streams(jio2, &oio_u2, &jcfg_u2, &ta_u, &st_u2) == S9_OK, "2-core SMP Ultra HDR JPG");
+        CHECK(st_u2.gainmap_bytes > 500u && st_u2.mpf_preview_bytes > 0u,
+              "Ultra HDR emits Gain Map + keeps MPF preview");
+        CHECK(tr_u.current_bytes == 0u && tr_u.peak_bytes < 464u * 1024u, "Ultra HDR SMP peak heap < 464 KiB");
+        CHECK(out_u1.size == out_u2.size && memcmp(out_u1.data, out_u2.data, out_u1.size) == 0,
+              "Ultra HDR 2-core SMP JPEG is 100% BIT-IDENTICAL to 1-core!");
+        /* Structural check: Lumix-Lab-safe Panasonic 2-entry native MPF, GContainer XMP, no primary ISO APP2, valid Gain Map */
+        size_t gm_off = out_u2.size - (size_t)st_u2.gainmap_bytes;
+        CHECK(gm_off > 1024u && out_u2.data[gm_off] == 0xFFu && out_u2.data[gm_off + 1u] == 0xD8u &&
+              out_u2.data[out_u2.size - 2u] == 0xFFu && out_u2.data[out_u2.size - 1u] == 0xD9u,
+              "Ultra HDR Gain Map appended with valid SOI/EOI");
+        bool has_gcont = false, has_xpacket = false, has_rating = false;
+        bool has_iso_pri = false, has_iso_gm = false, has_hdrgm = false;
+        size_t pos_mpf = 0u;
+        for (size_t p = 0; p + 28u < 65536u && p + 28u < out_u2.size; ++p) {
+            if (memcmp(out_u2.data + p, "Item:Semantic=\"GainMap\"", 23u) == 0) has_gcont = true;
+            if (memcmp(out_u2.data + p, "<?xpacket end='w'?>", 19u) == 0) has_xpacket = true;
+            if (memcmp(out_u2.data + p, "<xmp:Rating>0</xmp:Rating>", 26u) == 0) has_rating = true;
+            if (pos_mpf == 0u && memcmp(out_u2.data + p, "MPF\0II*\0", 8u) == 0) pos_mpf = p;
+            if (memcmp(out_u2.data + p, "urn:iso:std:iso:ts:21496:-1", 27u) == 0) has_iso_pri = true;
+        }
+        CHECK(has_xpacket && has_rating, "Ultra HDR primary XMP preserves <?xpacket> + <xmp:Rating>0</xmp:Rating>");
+        CHECK(pos_mpf > 0u && !has_iso_pri,
+              "Ultra HDR preserves native Panasonic APP2 MPF without primary APP2 ISO21496-1");
+        CHECK(out_u2.data[pos_mpf + 4u + 30u] == 2u && out_u2.data[pos_mpf + 4u + 31u] == 0u &&
+              out_u2.data[pos_mpf + 4u + 50u + 12u] == 2u && out_u2.data[pos_mpf + 4u + 50u + 13u] == 0u,
+              "Ultra HDR preserves native 2-entry MPF (NumberOfImages=2, dep1=2)");
+        for (size_t p = gm_off; p + 28u < out_u2.size; ++p) {
+            if (memcmp(out_u2.data + p, "urn:iso:std:iso:ts:21496:-1", 27u) == 0) has_iso_gm = true;
+            if (memcmp(out_u2.data + p, "hdrgm:Version", 13u) == 0) has_hdrgm = true;
+        }
+        CHECK(has_gcont && has_iso_gm && has_hdrgm,
+              "Ultra HDR contains GContainer XMP + GainMap ISO 21496-1 APP2 + hdrgm XMP");
+        printf("  -> Ultra HDR 2-core SMP: total=%zu B | gm=%u B | preview=%u B | peak_heap=%zu B\n",
+               out_u2.size, st_u2.gainmap_bytes, st_u2.mpf_preview_bytes, tr_u.peak_bytes);
+        s9_io_mem_destroy(&out_u1);
+        s9_io_mem_destroy(&out_u2);
+    }
 
     free(smp_scratch);
     s9_io_mem_destroy(&out1);
