@@ -67,7 +67,7 @@
 ### 第三步：前往 Releases 下载压缩包并解压到 SD 卡根目录
 
 1. 准备一张常用 SD 卡（推荐 UHS-II V60 或高速 UHS-I V30 卡，建议先在相机菜单里执行一次「格式化」以生成标准的 `DCIM` 目录）。
-2. 前往本仓库 **[GitHub Releases 页面](https://github.com/latteye/lumix-s9-hdr/releases)**，下载最新发布的固件压缩包 **`lumix-s9-hdr-v0.1.0-fw0210.zip`**（开发者也可按下文「从源码构建」运行 `python tools/build_sd_pack.py` 在 `sd_root/` 目录生成同名压缩包）。解压压缩包可得到以下打包文件：
+2. 前往本仓库 **[GitHub Releases 页面](https://github.com/latteye/lumix-s9-hdr/releases)**，下载正式版 **`lumix-s9-hdr-v0.1.0-fw0210.zip`**。本分支从源码构建的是 `v0.2.0-dev` 开发版，尚未发布。解压压缩包可得到以下打包文件：
    - `S9AUTO.BIN`（引导加载器，约 `868 字节`，含 `FNV-1a32` 校验与免拔电池热升级）
    - `S9HDR.DAT`（HDR 驻留核心载荷，约 `228 KB`）
    - `S9HDR.CFG`（默认菜单配置文件，纯文本格式，机内修改菜单后会自动更新）
@@ -205,7 +205,7 @@ ctest --test-dir build --output-on-failure -C Release
 依赖 Python 3.10+ 与 [Zig](https://ziglang.org/)（提供零配置 `aarch64-freestanding` 交叉工具链）；运行离线仿真测试另需 `pip install unicorn`。
 
 ```bash
-# 生成 sd_root/S9AUTO.BIN、sd_root/S9HDR.DAT 及可直传 Releases 的 sd_root/lumix-s9-hdr-v0.1.0-fw0210.zip
+# 生成 sd_root/S9AUTO.BIN、sd_root/S9HDR.DAT 及开发包 sd_root/lumix-s9-hdr-v0.2.0-dev-fw0210.zip
 python tools/build_sd_pack.py
 
 # 运行全套 9 场景 AArch64 Unicorn 硬件安全与功能仿真验证

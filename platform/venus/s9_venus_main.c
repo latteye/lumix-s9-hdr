@@ -2319,7 +2319,7 @@ static void write_fuse_progress(void *ctx, const char *stage, uint32_t step, uin
         uint64_t dt = s9_aarch64_read_cntvct() - g_fuse_t0;
         str_buf_t sb;
         sb_init(&sb, g_log_buf, sizeof(g_log_buf));
-        sb_str(&sb, "S9HDR v0.1.0 (DC-S9 FW 0210)\r\n");
+        sb_str(&sb, "S9HDR v" S9HDR_VERSION_STRING " (DC-S9 FW 0210)\r\n");
         sb_str(&sb, "MODE=FUSE\r\n");
         sb_str(&sb, "STAGE="); sb_str(&sb, stage ? stage : "?");
         sb_ch(&sb, ' '); sb_u64(&sb, step); sb_ch(&sb, '/'); sb_u64(&sb, total);
@@ -2490,7 +2490,7 @@ static int execute_three_frame_fuse(const char *in0, const char *in1, const char
 
     str_buf_t sb;
     sb_init(&sb, g_log_buf, sizeof(g_log_buf));
-    sb_str(&sb, "S9HDR v0.1.0 (DC-S9 FW 0210)\r\n");
+    sb_str(&sb, "S9HDR v" S9HDR_VERSION_STRING " (DC-S9 FW 0210)\r\n");
     sb_str(&sb, "MODE=FUSE\r\n");
     sb_str(&sb, "SELFTEST="); sb_str(&sb, (st_rc == S9_OK) ? "PASS\r\n" : "FAIL\r\n");
     sb_str(&sb, "RAW14_CFG="); sb_u64(&sb, g_menu.cfg.raw14_en);
@@ -3235,7 +3235,7 @@ static bool fuse_latest_dcim_bracket(bool manual_request) {
             }
             str_buf_t sb;
             sb_init(&sb, g_log_buf, sizeof(g_log_buf));
-            sb_str(&sb, "S9HDR v0.1.0 (DC-S9 FW 0210)\r\nMODE=ABORT_INCOMPLETE_MEDIA\r\n");
+            sb_str(&sb, "S9HDR v" S9HDR_VERSION_STRING " (DC-S9 FW 0210)\r\nMODE=ABORT_INCOMPLETE_MEDIA\r\n");
             sb_str(&sb, "KEEP_RW2="); sb_u64(&sb, g_menu.cfg.keep_rw2 ? 1u : 0u);
             sb_str(&sb, " ANY_RW2="); sb_u64(&sb, any_rw2 ? 1u : 0u);
             sb_str(&sb, " ALL_RW2="); sb_u64(&sb, all_cands_rw2 ? 1u : 0u);
@@ -3435,7 +3435,7 @@ static bool fuse_latest_dcim_bracket(bool manual_request) {
                               : (clean_warn ? "PARTIAL_CLEANUP_WARN\r\n" : "OK\r\n");
         str_buf_t sb;
         sb_init(&sb, g_log_buf, sizeof(g_log_buf));
-        sb_str(&sb, "S9HDR v0.1.0 (DC-S9 FW 0210)\r\n");
+        sb_str(&sb, "S9HDR v" S9HDR_VERSION_STRING " (DC-S9 FW 0210)\r\n");
         sb_str(&sb, "MODE="); sb_str(&sb, mode_name);
         sb_str(&sb, "RAW14_CFG="); sb_u64(&sb, g_menu.cfg.raw14_en);
         sb_str(&sb, " RAW14_HW="); sb_u64(&sb, g_state.raw14_status);
@@ -3572,7 +3572,7 @@ void s9_venus_job_c(void) {
                              : (g_cfg.mode_fuse ? "RESIDENT_HDR\r\n" : "MENU\r\n");
         str_buf_t sb;
         sb_init(&sb, g_log_buf, sizeof(g_log_buf));
-        sb_str(&sb, "S9HDR v0.1.0 (DC-S9 FW 0210)\r\n");
+        sb_str(&sb, "S9HDR v" S9HDR_VERSION_STRING " (DC-S9 FW 0210)\r\n");
         sb_str(&sb, "MODE="); sb_str(&sb, mode_tag);
         sb_str(&sb, "MENU_HOOK="); sb_str(&sb, g_state.key_hook_installed ? "INSTALLED\r\n" : "SKIPPED\r\n");
         sb_str(&sb, "HDR_MODE="); sb_u64(&sb, g_menu.cfg.mode);

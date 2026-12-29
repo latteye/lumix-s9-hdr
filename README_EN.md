@@ -67,7 +67,7 @@ Stock LUMIX firmware does not boot custom files from the SD card out of the box.
 ### Step 3: Download the Release Archive & Extract to Your SD Card Root
 
 1. Format an SD card in-camera first (recommended: UHS-II V60 or fast UHS-I V30) so the standard `DCIM` folder structure is ready.
-2. Open the **[GitHub Releases page](https://github.com/latteye/lumix-s9-hdr/releases)** and download the latest release archive **`lumix-s9-hdr-v0.1.0-fw0210.zip`** (developers can also generate it locally under `sd_root/` via `python tools/build_sd_pack.py`). Extracting the archive gives you the packaged files:
+2. Open the **[GitHub Releases page](https://github.com/latteye/lumix-s9-hdr/releases)** and download the published **`lumix-s9-hdr-v0.1.0-fw0210.zip`**. Building this branch locally produces the unreleased `v0.2.0-dev` development build. Extracting the archive gives you the packaged files:
    - `S9AUTO.BIN` (bootloader, `~868 bytes`, with `FNV-1a32` verification and battery-free hot reload)
    - `S9HDR.DAT` (resident HDR payload, `~228 KB`)
    - `S9HDR.CFG` (default plain-text `KEY=VALUE` configuration, automatically updated when you change menu settings in-camera)
@@ -193,7 +193,7 @@ ctest --test-dir build --output-on-failure -C Release
 Requires Python 3.10+ and [Zig](https://ziglang.org/) (`zig cc` AArch64 cross-compiler), plus `pip install unicorn` for ARM64 CPU emulation:
 
 ```bash
-# Build sd_root/S9AUTO.BIN, sd_root/S9HDR.DAT, and release archive sd_root/lumix-s9-hdr-v0.1.0-fw0210.zip
+# Build sd_root/S9AUTO.BIN, sd_root/S9HDR.DAT, and sd_root/lumix-s9-hdr-v0.2.0-dev-fw0210.zip
 python tools/build_sd_pack.py
 
 # Run all 9 AArch64 Unicorn hardware-safety & functional emulation scenarios
