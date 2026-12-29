@@ -12,7 +12,7 @@ extern "C" {
 #define S9HDR_VERSION_MAJOR 0
 #define S9HDR_VERSION_MINOR 2
 #define S9HDR_VERSION_PATCH 0
-#define S9HDR_VERSION_STRING "0.2.0-dev"
+#define S9HDR_VERSION_STRING "0.2.0"
 
 /* Sony IMX410 / Panasonic DC-S9 calibrated defaults */
 #define S9_IMX410_DEFAULT_WIDTH        6016u
