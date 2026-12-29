@@ -38,6 +38,21 @@ static inline void s9_jpg_cpu_relax(void) {
 #define S9_JPEG_NEON 0
 #endif
 
+#if defined(_MSC_VER)
+#include <stdlib.h>
+#endif
+
+static inline uint32_t s9_bswap32(uint32_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap32(v);
+#elif defined(_MSC_VER)
+    return (uint32_t)_byteswap_ulong((unsigned long)v);
+#else
+    return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
+           ((v & 0x00FF0000u) >> 8)  | ((v & 0xFF000000u) >> 24);
+#endif
+}
+
 /* ---------------- JPEG Standard Tables (ITU-T T.81 / ISO 10918-1) ---------------- */
 
 static const uint8_t k_zigzag[64] = {
@@ -156,168 +171,280 @@ static uint8_t clamp_u8(int32_t v) {
 #define DESCALE(x, n) (((x) + (1 << ((n) - 1))) >> (n))
 
 #if S9_JPEG_NEON
-static inline void neon_transpose_4x4_s32(int32x4_t *r0, int32x4_t *r1,
-                                          int32x4_t *r2, int32x4_t *r3) {
-    int32x4_t t0 = vtrn1q_s32(*r0, *r1);
-    int32x4_t t1 = vtrn2q_s32(*r0, *r1);
-    int32x4_t t2 = vtrn1q_s32(*r2, *r3);
-    int32x4_t t3 = vtrn2q_s32(*r2, *r3);
-    *r0 = vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t2)));
-    *r2 = vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t2)));
-    *r1 = vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t3)));
-    *r3 = vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t3)));
-}
+/*
+ * 8-wide 16-bit Q15 Loeffler 1D IDCT using vqrdmulhq_n_s16.
+ * Pass 1 takes dequantized coef[64] shifted << 1 (gain 2); Pass 2 outputs >> 4 + 128 (total 2D gain 1/8).
+ * Uses the cancellation-free z3/z4 rotation (-0.7857/+1.1759) so intermediates never overflow int16.
+ * When top4_only is true (rows 4..7 all zero), evaluates the exact 4-input reduced butterfly directly.
+ */
+static inline void neon_idct_1d_8col_s16(int16x8_t *x0, int16x8_t *x1, int16x8_t *x2, int16x8_t *x3,
+                                         int16x8_t *x4, int16x8_t *x5, int16x8_t *x6, int16x8_t *x7,
+                                         bool top4_only, int pass_idx) {
+    int16x8_t r0 = *x0, r1 = *x1, r2 = *x2, r3 = *x3;
+    int16x8_t tmp10, tmp11, tmp12, tmp13, t0, t1, t2, t3;
 
-static inline void neon_idct_1d_4col(int32x4_t *x0, int32x4_t *x1, int32x4_t *x2, int32x4_t *x3,
-                                     int32x4_t *x4, int32x4_t *x5, int32x4_t *x6, int32x4_t *x7,
-                                     int shift_bits) {
-    int32x4_t z2 = *x2, z3 = *x6;
-    int32x4_t z1 = vmulq_n_s32(vaddq_s32(z2, z3), FIX_0_541196100);
-    int32x4_t tmp2 = vmlsq_n_s32(z1, z3, FIX_1_847759065);
-    int32x4_t tmp3 = vmlaq_n_s32(z1, z2, FIX_0_765366865);
-    int32x4_t tmp0 = vshlq_n_s32(vaddq_s32(*x0, *x4), 13);
-    int32x4_t tmp1 = vshlq_n_s32(vsubq_s32(*x0, *x4), 13);
-    int32x4_t tmp10 = vaddq_s32(tmp0, tmp3), tmp13 = vsubq_s32(tmp0, tmp3);
-    int32x4_t tmp11 = vaddq_s32(tmp1, tmp2), tmp12 = vsubq_s32(tmp1, tmp2);
+    if (top4_only) {
+        int16x8_t z1   = vqrdmulhq_n_s16(r2, 17734); /*  0.541196100 */
+        int16x8_t tmp2 = z1;
+        int16x8_t tmp3 = vaddq_s16(z1, vqrdmulhq_n_s16(r2, 25080)); /* 1.306562965 */
+        tmp10 = vaddq_s16(r0, tmp3); tmp13 = vsubq_s16(r0, tmp3);
+        tmp11 = vaddq_s16(r0, tmp2); tmp12 = vsubq_s16(r0, tmp2);
 
-    int32x4_t t0 = *x7, t1 = *x5, t2 = *x3, t3 = *x1;
-    z1 = vaddq_s32(t0, t3); z2 = vaddq_s32(t1, t2);
-    z3 = vaddq_s32(t0, t2);
-    int32x4_t z4 = vaddq_s32(t1, t3);
-    int32x4_t z5 = vmulq_n_s32(vaddq_s32(z3, z4), FIX_1_175875602);
-    t0 = vmulq_n_s32(t0, FIX_0_298631336);
-    t1 = vmulq_n_s32(t1, FIX_2_053119869);
-    t2 = vmulq_n_s32(t2, FIX_3_072711026);
-    t3 = vmulq_n_s32(t3, FIX_1_501321110);
-    z1 = vmulq_n_s32(z1, -FIX_0_899976223);
-    z2 = vmulq_n_s32(z2, -FIX_2_562915447);
-    z3 = vmlsq_n_s32(z5, z3, FIX_1_961570560);
-    z4 = vmlsq_n_s32(z5, z4, FIX_0_390180644);
-    t0 = vaddq_s32(t0, vaddq_s32(z1, z3));
-    t1 = vaddq_s32(t1, vaddq_s32(z2, z4));
-    t2 = vaddq_s32(t2, vaddq_s32(z2, z3));
-    t3 = vaddq_s32(t3, vaddq_s32(z1, z4));
-
-    if (shift_bits == 11) {
-        *x0 = vrshrq_n_s32(vaddq_s32(tmp10, t3), 11);
-        *x7 = vrshrq_n_s32(vsubq_s32(tmp10, t3), 11);
-        *x1 = vrshrq_n_s32(vaddq_s32(tmp11, t2), 11);
-        *x6 = vrshrq_n_s32(vsubq_s32(tmp11, t2), 11);
-        *x2 = vrshrq_n_s32(vaddq_s32(tmp12, t1), 11);
-        *x5 = vrshrq_n_s32(vsubq_s32(tmp12, t1), 11);
-        *x3 = vrshrq_n_s32(vaddq_s32(tmp13, t0), 11);
-        *x4 = vrshrq_n_s32(vsubq_s32(tmp13, t0), 11);
+        int16x8_t c1_1 = vaddq_s16(r1, vqrdmulhq_n_s16(r1, 12682)); /* 1.387039845 */
+        int16x8_t c3_1 = vaddq_s16(r1, vqrdmulhq_n_s16(r1,  5763)); /* 1.175875602 */
+        int16x8_t c5_1 = vqrdmulhq_n_s16(r1, 25746);                /* 0.785694958 */
+        int16x8_t c7_1 = vqrdmulhq_n_s16(r1,  9041);                /* 0.275899379 */
+        int16x8_t c1_3 = vaddq_s16(r3, vqrdmulhq_n_s16(r3, 12682));
+        int16x8_t c3_3 = vaddq_s16(r3, vqrdmulhq_n_s16(r3,  5763));
+        int16x8_t c5_3 = vqrdmulhq_n_s16(r3, 25746);
+        int16x8_t c7_3 = vqrdmulhq_n_s16(r3,  9041);
+        t0 = vsubq_s16(c7_1, c5_3);
+        t1 = vsubq_s16(c5_1, c1_3);
+        t2 = vsubq_s16(c3_1, c7_3);
+        t3 = vaddq_s16(c1_1, c3_3);
     } else {
-        int32x4_t v128 = vdupq_n_s32(128);
-        *x0 = vaddq_s32(v128, vrshrq_n_s32(vaddq_s32(tmp10, t3), 18));
-        *x7 = vaddq_s32(v128, vrshrq_n_s32(vsubq_s32(tmp10, t3), 18));
-        *x1 = vaddq_s32(v128, vrshrq_n_s32(vaddq_s32(tmp11, t2), 18));
-        *x6 = vaddq_s32(v128, vrshrq_n_s32(vsubq_s32(tmp11, t2), 18));
-        *x2 = vaddq_s32(v128, vrshrq_n_s32(vaddq_s32(tmp12, t1), 18));
-        *x5 = vaddq_s32(v128, vrshrq_n_s32(vsubq_s32(tmp12, t1), 18));
-        *x3 = vaddq_s32(v128, vrshrq_n_s32(vaddq_s32(tmp13, t0), 18));
-        *x4 = vaddq_s32(v128, vrshrq_n_s32(vsubq_s32(tmp13, t0), 18));
+        int16x8_t r4 = *x4, r5 = *x5, r6 = *x6, r7 = *x7;
+        int16x8_t z1   = vqrdmulhq_n_s16(vaddq_s16(r2, r6), 17734); /*  0.541196100 */
+        int16x8_t tmp2 = vaddq_s16(z1, vsubq_s16(vqrdmulhq_n_s16(r6, 4989), vshlq_n_s16(r6, 1))); /* -1.847759065 */
+        int16x8_t tmp3 = vaddq_s16(z1, vqrdmulhq_n_s16(r2, 25080)); /*  0.765366865 */
+        int16x8_t tmp0 = vaddq_s16(r0, r4);
+        int16x8_t tmp1 = vsubq_s16(r0, r4);
+        tmp10 = vaddq_s16(tmp0, tmp3); tmp13 = vsubq_s16(tmp0, tmp3);
+        tmp11 = vaddq_s16(tmp1, tmp2); tmp12 = vsubq_s16(tmp1, tmp2);
+
+        int16x8_t s1 = vaddq_s16(r7, r1);
+        int16x8_t s2 = vaddq_s16(r5, r3);
+        int16x8_t s3 = vaddq_s16(r7, r3);
+        int16x8_t s4 = vaddq_s16(r5, r1);
+        int16x8_t z1o = vqrdmulhq_n_s16(s1, -29490); /* -0.899976223 */
+        int16x8_t z2o = vsubq_s16(vqrdmulhq_n_s16(s2, -18446), vshlq_n_s16(s2, 1)); /* -2.562915447 */
+        int16x8_t z3o = vaddq_s16(vqrdmulhq_n_s16(s3, -25746), vaddq_s16(s4, vqrdmulhq_n_s16(s4, 5763)));
+        int16x8_t z4o = vaddq_s16(vaddq_s16(s3, vqrdmulhq_n_s16(s3, 5763)), vqrdmulhq_n_s16(s4, 25746));
+
+        t0 = vaddq_s16(vqrdmulhq_n_s16(r7, 9786), vaddq_s16(z1o, z3o)); /* 0.298631336 */
+        t1 = vaddq_s16(vaddq_s16(vshlq_n_s16(r5, 1), vqrdmulhq_n_s16(r5, 1741)), vaddq_s16(z2o, z4o)); /* 2.053119869 */
+        t2 = vaddq_s16(vaddq_s16(vaddq_s16(r3, vshlq_n_s16(r3, 1)), vqrdmulhq_n_s16(r3, 2383)), vaddq_s16(z2o, z3o)); /* 3.072711026 */
+        t3 = vaddq_s16(vsubq_s16(vshlq_n_s16(r1, 1), vqrdmulhq_n_s16(r1, 16341)), vaddq_s16(z1o, z4o)); /* 1.501321110 */
+    }
+
+    if (pass_idx == 1) {
+        *x0 = vqaddq_s16(tmp10, t3); *x7 = vqsubq_s16(tmp10, t3);
+        *x1 = vqaddq_s16(tmp11, t2); *x6 = vqsubq_s16(tmp11, t2);
+        *x2 = vqaddq_s16(tmp12, t1); *x5 = vqsubq_s16(tmp12, t1);
+        *x3 = vqaddq_s16(tmp13, t0); *x4 = vqsubq_s16(tmp13, t0);
+    } else {
+        int16x8_t v128 = vdupq_n_s16(128);
+        *x0 = vaddq_s16(v128, vrshrq_n_s16(vqaddq_s16(tmp10, t3), 4));
+        *x7 = vaddq_s16(v128, vrshrq_n_s16(vqsubq_s16(tmp10, t3), 4));
+        *x1 = vaddq_s16(v128, vrshrq_n_s16(vqaddq_s16(tmp11, t2), 4));
+        *x6 = vaddq_s16(v128, vrshrq_n_s16(vqsubq_s16(tmp11, t2), 4));
+        *x2 = vaddq_s16(v128, vrshrq_n_s16(vqaddq_s16(tmp12, t1), 4));
+        *x5 = vaddq_s16(v128, vrshrq_n_s16(vqsubq_s16(tmp12, t1), 4));
+        *x3 = vaddq_s16(v128, vrshrq_n_s16(vqaddq_s16(tmp13, t0), 4));
+        *x4 = vaddq_s16(v128, vrshrq_n_s16(vqsubq_s16(tmp13, t0), 4));
     }
 }
 
-static inline void neon_fdct_1d_4col(int32x4_t *x0, int32x4_t *x1, int32x4_t *x2, int32x4_t *x3,
-                                     int32x4_t *x4, int32x4_t *x5, int32x4_t *x6, int32x4_t *x7,
-                                     int pass_idx) {
-    int32x4_t tmp0 = vaddq_s32(*x0, *x7), tmp7 = vsubq_s32(*x0, *x7);
-    int32x4_t tmp1 = vaddq_s32(*x1, *x6), tmp6 = vsubq_s32(*x1, *x6);
-    int32x4_t tmp2 = vaddq_s32(*x2, *x5), tmp5 = vsubq_s32(*x2, *x5);
-    int32x4_t tmp3 = vaddq_s32(*x3, *x4), tmp4 = vsubq_s32(*x3, *x4);
+static inline void neon_transpose_8x8_s16(int16x8_t *r0, int16x8_t *r1, int16x8_t *r2, int16x8_t *r3,
+                                          int16x8_t *r4, int16x8_t *r5, int16x8_t *r6, int16x8_t *r7) {
+    int16x8_t a0 = vtrn1q_s16(*r0, *r1), a1 = vtrn2q_s16(*r0, *r1);
+    int16x8_t a2 = vtrn1q_s16(*r2, *r3), a3 = vtrn2q_s16(*r2, *r3);
+    int16x8_t a4 = vtrn1q_s16(*r4, *r5), a5 = vtrn2q_s16(*r4, *r5);
+    int16x8_t a6 = vtrn1q_s16(*r6, *r7), a7 = vtrn2q_s16(*r6, *r7);
 
-    int32x4_t tmp10 = vaddq_s32(tmp0, tmp3), tmp13 = vsubq_s32(tmp0, tmp3);
-    int32x4_t tmp11 = vaddq_s32(tmp1, tmp2), tmp12 = vsubq_s32(tmp1, tmp2);
-    int32x4_t z1 = vmulq_n_s32(vaddq_s32(tmp12, tmp13), FIX_0_541196100);
+    int32x4_t b0 = vtrn1q_s32(vreinterpretq_s32_s16(a0), vreinterpretq_s32_s16(a2));
+    int32x4_t b2 = vtrn2q_s32(vreinterpretq_s32_s16(a0), vreinterpretq_s32_s16(a2));
+    int32x4_t b1 = vtrn1q_s32(vreinterpretq_s32_s16(a1), vreinterpretq_s32_s16(a3));
+    int32x4_t b3 = vtrn2q_s32(vreinterpretq_s32_s16(a1), vreinterpretq_s32_s16(a3));
+    int32x4_t b4 = vtrn1q_s32(vreinterpretq_s32_s16(a4), vreinterpretq_s32_s16(a6));
+    int32x4_t b6 = vtrn2q_s32(vreinterpretq_s32_s16(a4), vreinterpretq_s32_s16(a6));
+    int32x4_t b5 = vtrn1q_s32(vreinterpretq_s32_s16(a5), vreinterpretq_s32_s16(a7));
+    int32x4_t b7 = vtrn2q_s32(vreinterpretq_s32_s16(a5), vreinterpretq_s32_s16(a7));
 
-    int32x4_t z4 = vaddq_s32(tmp4, tmp7), z2 = vaddq_s32(tmp5, tmp6);
-    int32x4_t z3 = vaddq_s32(tmp4, tmp6), z1b = vaddq_s32(tmp5, tmp7);
-    int32x4_t z5 = vmulq_n_s32(vaddq_s32(z3, z1b), FIX_1_175875602);
-    tmp4 = vmulq_n_s32(tmp4, FIX_0_298631336);
-    tmp5 = vmulq_n_s32(tmp5, FIX_2_053119869);
-    tmp6 = vmulq_n_s32(tmp6, FIX_3_072711026);
-    tmp7 = vmulq_n_s32(tmp7, FIX_1_501321110);
-    z4 = vmulq_n_s32(z4, -FIX_0_899976223);
-    z2 = vmulq_n_s32(z2, -FIX_2_562915447);
-    z3 = vmlsq_n_s32(z5, z3, FIX_1_961570560);
-    z1b = vmlsq_n_s32(z5, z1b, FIX_0_390180644);
+    *r0 = vreinterpretq_s16_s64(vtrn1q_s64(vreinterpretq_s64_s32(b0), vreinterpretq_s64_s32(b4)));
+    *r4 = vreinterpretq_s16_s64(vtrn2q_s64(vreinterpretq_s64_s32(b0), vreinterpretq_s64_s32(b4)));
+    *r1 = vreinterpretq_s16_s64(vtrn1q_s64(vreinterpretq_s64_s32(b1), vreinterpretq_s64_s32(b5)));
+    *r5 = vreinterpretq_s16_s64(vtrn2q_s64(vreinterpretq_s64_s32(b1), vreinterpretq_s64_s32(b5)));
+    *r2 = vreinterpretq_s16_s64(vtrn1q_s64(vreinterpretq_s64_s32(b2), vreinterpretq_s64_s32(b6)));
+    *r6 = vreinterpretq_s16_s64(vtrn2q_s64(vreinterpretq_s64_s32(b2), vreinterpretq_s64_s32(b6)));
+    *r3 = vreinterpretq_s16_s64(vtrn1q_s64(vreinterpretq_s64_s32(b3), vreinterpretq_s64_s32(b7)));
+    *r7 = vreinterpretq_s16_s64(vtrn2q_s64(vreinterpretq_s64_s32(b3), vreinterpretq_s64_s32(b7)));
+}
+
+/*
+ * 8-wide 16-bit Q15 Loeffler 1D FDCT using vqrdmulhq_n_s16 with integer+fraction split.
+ * Pass 1 inputs are (pixel-128) << 1 in [-256, +254] -> outputs in [-2048, +2032] (exact).
+ * Pass 2 inputs are in [-2048, +2032], max intermediate < 22,000 (< 32,767), outputs >> 4 in [-1024, +1016].
+ */
+static inline void neon_fdct_1d_8col_s16(int16x8_t *x0, int16x8_t *x1, int16x8_t *x2, int16x8_t *x3,
+                                         int16x8_t *x4, int16x8_t *x5, int16x8_t *x6, int16x8_t *x7,
+                                         int pass_idx) {
+    int16x8_t tmp0 = vaddq_s16(*x0, *x7), tmp7 = vsubq_s16(*x0, *x7);
+    int16x8_t tmp1 = vaddq_s16(*x1, *x6), tmp6 = vsubq_s16(*x1, *x6);
+    int16x8_t tmp2 = vaddq_s16(*x2, *x5), tmp5 = vsubq_s16(*x2, *x5);
+    int16x8_t tmp3 = vaddq_s16(*x3, *x4), tmp4 = vsubq_s16(*x3, *x4);
+
+    int16x8_t tmp10 = vaddq_s16(tmp0, tmp3), tmp13 = vsubq_s16(tmp0, tmp3);
+    int16x8_t tmp11 = vaddq_s16(tmp1, tmp2), tmp12 = vsubq_s16(tmp1, tmp2);
+    int16x8_t z1 = vqrdmulhq_n_s16(vaddq_s16(tmp12, tmp13), 17734); /* 0.541196100 */
+
+    int16x8_t z4 = vaddq_s16(tmp4, tmp7), z2 = vaddq_s16(tmp5, tmp6);
+    int16x8_t z3 = vaddq_s16(tmp4, tmp6), z1b = vaddq_s16(tmp5, tmp7);
+    int16x8_t z34 = vaddq_s16(z3, z1b);
+    int16x8_t z5 = vaddq_s16(z34, vqrdmulhq_n_s16(z34, 5763)); /* 1.175875602 */
+
+    tmp4 = vqrdmulhq_n_s16(tmp4, 9786);                                                /*  0.298631336 */
+    tmp5 = vaddq_s16(vshlq_n_s16(tmp5, 1), vqrdmulhq_n_s16(tmp5, 1741));               /*  2.053119869 */
+    tmp6 = vaddq_s16(vaddq_s16(tmp6, vshlq_n_s16(tmp6, 1)), vqrdmulhq_n_s16(tmp6, 2383)); /* 3.072711026 */
+    tmp7 = vaddq_s16(tmp7, vqrdmulhq_n_s16(tmp7, 16427));                              /*  1.501321110 */
+    z4   = vqrdmulhq_n_s16(z4, -29490);                                                /* -0.899976223 */
+    z2   = vsubq_s16(vqrdmulhq_n_s16(z2, 14322), vaddq_s16(z2, vshlq_n_s16(z2, 1)));   /* -2.562915447 */
+    z3   = vaddq_s16(vsubq_s16(z5, vshlq_n_s16(z3, 1)), vqrdmulhq_n_s16(z3, 1259));    /* -1.961570560 */
+    z1b  = vaddq_s16(z5, vqrdmulhq_n_s16(z1b, -12785));                                /* -0.390180644 */
+
+    int16x8_t o0 = vaddq_s16(tmp10, tmp11);
+    int16x8_t o4 = vsubq_s16(tmp10, tmp11);
+    int16x8_t o2 = vaddq_s16(z1, vqrdmulhq_n_s16(tmp13, 25080));                       /*  0.765366865 */
+    int16x8_t o6 = vaddq_s16(vsubq_s16(z1, vshlq_n_s16(tmp12, 1)), vqrdmulhq_n_s16(tmp12, 4989)); /* -1.847759065 */
+    int16x8_t o7 = vaddq_s16(tmp4, vaddq_s16(z4, z3));
+    int16x8_t o5 = vaddq_s16(tmp5, vaddq_s16(z2, z1b));
+    int16x8_t o3 = vaddq_s16(tmp6, vaddq_s16(z2, z3));
+    int16x8_t o1 = vaddq_s16(tmp7, vaddq_s16(z4, z1b));
 
     if (pass_idx == 1) {
-        *x0 = vshlq_n_s32(vaddq_s32(tmp10, tmp11), 2);
-        *x4 = vshlq_n_s32(vsubq_s32(tmp10, tmp11), 2);
-        *x2 = vrshrq_n_s32(vmlaq_n_s32(z1, tmp13, FIX_0_765366865), 11);
-        *x6 = vrshrq_n_s32(vmlsq_n_s32(z1, tmp12, FIX_1_847759065), 11);
-        *x7 = vrshrq_n_s32(vaddq_s32(tmp4, vaddq_s32(z4, z3)), 11);
-        *x5 = vrshrq_n_s32(vaddq_s32(tmp5, vaddq_s32(z2, z1b)), 11);
-        *x3 = vrshrq_n_s32(vaddq_s32(tmp6, vaddq_s32(z2, z3)), 11);
-        *x1 = vrshrq_n_s32(vaddq_s32(tmp7, vaddq_s32(z4, z1b)), 11);
+        *x0 = o0; *x1 = o1; *x2 = o2; *x3 = o3;
+        *x4 = o4; *x5 = o5; *x6 = o6; *x7 = o7;
     } else {
-        *x0 = vrshrq_n_s32(vaddq_s32(tmp10, tmp11), 5);
-        *x4 = vrshrq_n_s32(vsubq_s32(tmp10, tmp11), 5);
-        *x2 = vrshrq_n_s32(vmlaq_n_s32(z1, tmp13, FIX_0_765366865), 18);
-        *x6 = vrshrq_n_s32(vmlsq_n_s32(z1, tmp12, FIX_1_847759065), 18);
-        *x7 = vrshrq_n_s32(vaddq_s32(tmp4, vaddq_s32(z4, z3)), 18);
-        *x5 = vrshrq_n_s32(vaddq_s32(tmp5, vaddq_s32(z2, z1b)), 18);
-        *x3 = vrshrq_n_s32(vaddq_s32(tmp6, vaddq_s32(z2, z3)), 18);
-        *x1 = vrshrq_n_s32(vaddq_s32(tmp7, vaddq_s32(z4, z1b)), 18);
+        *x0 = vrshrq_n_s16(o0, 4); *x1 = vrshrq_n_s16(o1, 4);
+        *x2 = vrshrq_n_s16(o2, 4); *x3 = vrshrq_n_s16(o3, 4);
+        *x4 = vrshrq_n_s16(o4, 4); *x5 = vrshrq_n_s16(o5, 4);
+        *x6 = vrshrq_n_s16(o6, 4); *x7 = vrshrq_n_s16(o7, 4);
     }
 }
 #endif
 
-static void jpeg_idct_8x8(const int16_t coef[64], uint8_t col_mask, uint8_t *out_rows, uint32_t out_stride) {
 #if S9_JPEG_NEON
-    int16x8_t r0 = vld1q_s16(coef +  0), r1 = vld1q_s16(coef +  8);
-    int16x8_t r2 = vld1q_s16(coef + 16), r3 = vld1q_s16(coef + 24);
-    int16x8_t r4 = vld1q_s16(coef + 32), r5 = vld1q_s16(coef + 40);
-    int16x8_t r6 = vld1q_s16(coef + 48), r7 = vld1q_s16(coef + 56);
-
-    int32x4_t a0 = vmovl_s16(vget_low_s16(r0));
-    int32x4_t a1 = vmovl_s16(vget_low_s16(r1));
-    int32x4_t a2 = vmovl_s16(vget_low_s16(r2));
-    int32x4_t a3 = vmovl_s16(vget_low_s16(r3));
-    int32x4_t a4 = vmovl_s16(vget_low_s16(r4));
-    int32x4_t a5 = vmovl_s16(vget_low_s16(r5));
-    int32x4_t a6 = vmovl_s16(vget_low_s16(r6));
-    int32x4_t a7 = vmovl_s16(vget_low_s16(r7));
-
-    /* 1) 1D IDCT down left 4 columns; skip right 4 columns + 2 transposes when cols 4..7 are all zero! */
-    neon_idct_1d_4col(&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, 11);
-    neon_transpose_4x4_s32(&a0, &a1, &a2, &a3);
-    neon_transpose_4x4_s32(&a4, &a5, &a6, &a7);
-
-    int32x4_t b0, b1, b2, b3, b4, b5, b6, b7;
-    if ((col_mask & 0xF0u) == 0u) {
-        b0 = b1 = b2 = b3 = b4 = b5 = b6 = b7 = vdupq_n_s32(0);
-    } else {
-        b0 = vmovl_s16(vget_high_s16(r0)); b1 = vmovl_s16(vget_high_s16(r1));
-        b2 = vmovl_s16(vget_high_s16(r2)); b3 = vmovl_s16(vget_high_s16(r3));
-        b4 = vmovl_s16(vget_high_s16(r4)); b5 = vmovl_s16(vget_high_s16(r5));
-        b6 = vmovl_s16(vget_high_s16(r6)); b7 = vmovl_s16(vget_high_s16(r7));
-        neon_idct_1d_4col(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, 11);
-        neon_transpose_4x4_s32(&b0, &b1, &b2, &b3);
-        neon_transpose_4x4_s32(&b4, &b5, &b6, &b7);
+static void jpeg_idct_8x8(const int16_t coef[64], uint8_t zz_or,
+                          uint8_t *out_rows, uint32_t out_stride) {
+    /*
+     * Bit-exact 1D fast paths for sparse blocks (very common in Cb/Cr, sky, & edges):
+     *   - Only row 0 nonzero ((zz_or & 0x38u) == 0u) -> 1 horizontal 1D IDCT, broadcast 8 rows!
+     *   - Only col 0 nonzero ((zz_or & 0x07u) == 0u) -> 1 vertical 1D IDCT, broadcast 1 byte/row!
+     */
+    if ((zz_or & 0x38u) == 0u) {
+#else
+static void jpeg_idct_8x8(const int16_t coef[64], uint8_t col_mask, uint8_t row_mask,
+                          uint8_t *out_rows, uint32_t out_stride) {
+    if ((row_mask & 0xFEu) == 0u) {
+#endif
+        int32_t w0 = (int32_t)coef[0] * 4, w1 = (int32_t)coef[1] * 4;
+        int32_t w2 = (int32_t)coef[2] * 4, w3 = (int32_t)coef[3] * 4;
+        int32_t w4 = (int32_t)coef[4] * 4, w5 = (int32_t)coef[5] * 4;
+        int32_t w6 = (int32_t)coef[6] * 4, w7 = (int32_t)coef[7] * 4;
+        int32_t z1 = (w2 + w6) * FIX_0_541196100;
+        int32_t tmp2 = z1 + w6 * (-FIX_1_847759065);
+        int32_t tmp3 = z1 + w2 * FIX_0_765366865;
+        int32_t tmp0 = (w0 + w4) << 13, tmp1 = (w0 - w4) << 13;
+        int32_t tmp10 = tmp0 + tmp3, tmp13 = tmp0 - tmp3;
+        int32_t tmp11 = tmp1 + tmp2, tmp12 = tmp1 - tmp2;
+        int32_t t0 = w7, t1 = w5, t2 = w3, t3 = w1;
+        z1 = t0 + t3; int32_t z2 = t1 + t2, z3 = t0 + t2, z4 = t1 + t3;
+        int32_t z5 = (z3 + z4) * FIX_1_175875602;
+        t0 *= FIX_0_298631336; t1 *= FIX_2_053119869;
+        t2 *= FIX_3_072711026; t3 *= FIX_1_501321110;
+        z1 *= (-FIX_0_899976223); z2 *= (-FIX_2_562915447);
+        z3 *= (-FIX_1_961570560); z4 *= (-FIX_0_390180644);
+        z3 += z5; z4 += z5;
+        t0 += z1 + z3; t1 += z2 + z4; t2 += z2 + z3; t3 += z1 + z4;
+        uint8_t row0[8];
+        row0[0] = clamp_u8(128 + DESCALE(tmp10 + t3, 18));
+        row0[7] = clamp_u8(128 + DESCALE(tmp10 - t3, 18));
+        row0[1] = clamp_u8(128 + DESCALE(tmp11 + t2, 18));
+        row0[6] = clamp_u8(128 + DESCALE(tmp11 - t2, 18));
+        row0[2] = clamp_u8(128 + DESCALE(tmp12 + t1, 18));
+        row0[5] = clamp_u8(128 + DESCALE(tmp12 - t1, 18));
+        row0[3] = clamp_u8(128 + DESCALE(tmp13 + t0, 18));
+        row0[4] = clamp_u8(128 + DESCALE(tmp13 - t0, 18));
+#if S9_JPEG_NEON
+        uint8x8_t v = vld1_u8(row0);
+        for (uint32_t r = 0u; r < 8u; ++r) vst1_u8(out_rows + r * out_stride, v);
+#else
+        for (uint32_t r = 0u; r < 8u; ++r) memcpy(out_rows + r * out_stride, row0, 8u);
+#endif
+        return;
+    }
+#if S9_JPEG_NEON
+    if ((zz_or & 0x07u) == 0u) {
+#else
+    if ((col_mask & 0xFEu) == 0u) {
+#endif
+        int32_t z2 = coef[16], z3 = coef[48];
+        int32_t z1 = (z2 + z3) * FIX_0_541196100;
+        int32_t tmp2 = z1 + z3 * (-FIX_1_847759065);
+        int32_t tmp3 = z1 + z2 * FIX_0_765366865;
+        int32_t tmp0 = ((int32_t)coef[0] + (int32_t)coef[32]) << 13;
+        int32_t tmp1 = ((int32_t)coef[0] - (int32_t)coef[32]) << 13;
+        int32_t tmp10 = tmp0 + tmp3, tmp13 = tmp0 - tmp3;
+        int32_t tmp11 = tmp1 + tmp2, tmp12 = tmp1 - tmp2;
+        int32_t t0 = coef[56], t1 = coef[40], t2 = coef[24], t3 = coef[8];
+        z1 = t0 + t3; z2 = t1 + t2; z3 = t0 + t2; int32_t z4 = t1 + t3;
+        int32_t z5 = (z3 + z4) * FIX_1_175875602;
+        t0 *= FIX_0_298631336; t1 *= FIX_2_053119869;
+        t2 *= FIX_3_072711026; t3 *= FIX_1_501321110;
+        z1 *= (-FIX_0_899976223); z2 *= (-FIX_2_562915447);
+        z3 *= (-FIX_1_961570560); z4 *= (-FIX_0_390180644);
+        z3 += z5; z4 += z5;
+        t0 += z1 + z3; t1 += z2 + z4; t2 += z2 + z3; t3 += z1 + z4;
+        uint8_t col0[8];
+        col0[0] = clamp_u8(128 + DESCALE(DESCALE(tmp10 + t3, 11), 5));
+        col0[7] = clamp_u8(128 + DESCALE(DESCALE(tmp10 - t3, 11), 5));
+        col0[1] = clamp_u8(128 + DESCALE(DESCALE(tmp11 + t2, 11), 5));
+        col0[6] = clamp_u8(128 + DESCALE(DESCALE(tmp11 - t2, 11), 5));
+        col0[2] = clamp_u8(128 + DESCALE(DESCALE(tmp12 + t1, 11), 5));
+        col0[5] = clamp_u8(128 + DESCALE(DESCALE(tmp12 - t1, 11), 5));
+        col0[3] = clamp_u8(128 + DESCALE(DESCALE(tmp13 + t0, 11), 5));
+        col0[4] = clamp_u8(128 + DESCALE(DESCALE(tmp13 - t0, 11), 5));
+        for (uint32_t r = 0u; r < 8u; ++r) {
+#if S9_JPEG_NEON
+            vst1_u8(out_rows + r * out_stride, vdup_n_u8(col0[r]));
+#else
+            uint64_t pat = (uint64_t)col0[r] * 0x0101010101010101ULL;
+            memcpy(out_rows + r * out_stride, &pat, 8u);
+#endif
+        }
+        return;
     }
 
-    /* 3) 1D IDCT across rows 0..3 and rows 4..7 */
-    neon_idct_1d_4col(&a0, &a1, &a2, &a3, &b0, &b1, &b2, &b3, 18);
-    neon_idct_1d_4col(&a4, &a5, &a6, &a7, &b4, &b5, &b6, &b7, 18);
+#if S9_JPEG_NEON
+    bool top4_rows = ((zz_or & 0x20u) == 0u);
+    bool top4_cols = ((zz_or & 0x04u) == 0u);
+    int16x8_t r0 = vqshlq_n_s16(vld1q_s16(coef +  0), 1);
+    int16x8_t r1 = vqshlq_n_s16(vld1q_s16(coef +  8), 1);
+    int16x8_t r2 = vqshlq_n_s16(vld1q_s16(coef + 16), 1);
+    int16x8_t r3 = vqshlq_n_s16(vld1q_s16(coef + 24), 1);
+    int16x8_t r4, r5, r6, r7;
+    if (top4_rows) {
+        r4 = r5 = r6 = r7 = vdupq_n_s16(0);
+    } else {
+        r4 = vqshlq_n_s16(vld1q_s16(coef + 32), 1);
+        r5 = vqshlq_n_s16(vld1q_s16(coef + 40), 1);
+        r6 = vqshlq_n_s16(vld1q_s16(coef + 48), 1);
+        r7 = vqshlq_n_s16(vld1q_s16(coef + 56), 1);
+    }
 
-    /* 4) Transpose back to horizontal rows and saturating-pack to uint8_t */
-    neon_transpose_4x4_s32(&a0, &a1, &a2, &a3);
-    neon_transpose_4x4_s32(&b0, &b1, &b2, &b3);
-    neon_transpose_4x4_s32(&a4, &a5, &a6, &a7);
-    neon_transpose_4x4_s32(&b4, &b5, &b6, &b7);
+    neon_idct_1d_8col_s16(&r0, &r1, &r2, &r3, &r4, &r5, &r6, &r7, top4_rows, 1);
+    neon_transpose_8x8_s16(&r0, &r1, &r2, &r3, &r4, &r5, &r6, &r7);
+    neon_idct_1d_8col_s16(&r0, &r1, &r2, &r3, &r4, &r5, &r6, &r7, top4_cols, 2);
+    neon_transpose_8x8_s16(&r0, &r1, &r2, &r3, &r4, &r5, &r6, &r7);
 
-    vst1_u8(out_rows + 0u * out_stride, vqmovun_s16(vcombine_s16(vqmovn_s32(a0), vqmovn_s32(b0))));
-    vst1_u8(out_rows + 1u * out_stride, vqmovun_s16(vcombine_s16(vqmovn_s32(a1), vqmovn_s32(b1))));
-    vst1_u8(out_rows + 2u * out_stride, vqmovun_s16(vcombine_s16(vqmovn_s32(a2), vqmovn_s32(b2))));
-    vst1_u8(out_rows + 3u * out_stride, vqmovun_s16(vcombine_s16(vqmovn_s32(a3), vqmovn_s32(b3))));
-    vst1_u8(out_rows + 4u * out_stride, vqmovun_s16(vcombine_s16(vqmovn_s32(a4), vqmovn_s32(b4))));
-    vst1_u8(out_rows + 5u * out_stride, vqmovun_s16(vcombine_s16(vqmovn_s32(a5), vqmovn_s32(b5))));
-    vst1_u8(out_rows + 6u * out_stride, vqmovun_s16(vcombine_s16(vqmovn_s32(a6), vqmovn_s32(b6))));
-    vst1_u8(out_rows + 7u * out_stride, vqmovun_s16(vcombine_s16(vqmovn_s32(a7), vqmovn_s32(b7))));
+    vst1_u8(out_rows + 0u * out_stride, vqmovun_s16(r0));
+    vst1_u8(out_rows + 1u * out_stride, vqmovun_s16(r1));
+    vst1_u8(out_rows + 2u * out_stride, vqmovun_s16(r2));
+    vst1_u8(out_rows + 3u * out_stride, vqmovun_s16(r3));
+    vst1_u8(out_rows + 4u * out_stride, vqmovun_s16(r4));
+    vst1_u8(out_rows + 5u * out_stride, vqmovun_s16(r5));
+    vst1_u8(out_rows + 6u * out_stride, vqmovun_s16(r6));
+    vst1_u8(out_rows + 7u * out_stride, vqmovun_s16(r7));
 #else
     int32_t ws[64];
 
@@ -403,50 +530,31 @@ static void jpeg_idct_8x8(const int16_t coef[64], uint8_t col_mask, uint8_t *out
 static void jpeg_fdct_8x8(const uint8_t *in_rows, uint32_t in_stride, int32_t out_nat[64]) {
 #if S9_JPEG_NEON
     const uint8x8_t v128 = vdup_n_u8(128u);
-    int16x8_t r0 = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 0u * in_stride), v128));
-    int16x8_t r1 = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 1u * in_stride), v128));
-    int16x8_t r2 = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 2u * in_stride), v128));
-    int16x8_t r3 = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 3u * in_stride), v128));
-    int16x8_t r4 = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 4u * in_stride), v128));
-    int16x8_t r5 = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 5u * in_stride), v128));
-    int16x8_t r6 = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 6u * in_stride), v128));
-    int16x8_t r7 = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 7u * in_stride), v128));
+    int16x8_t r0 = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 0u * in_stride), v128)), 1);
+    int16x8_t r1 = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 1u * in_stride), v128)), 1);
+    int16x8_t r2 = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 2u * in_stride), v128)), 1);
+    int16x8_t r3 = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 3u * in_stride), v128)), 1);
+    int16x8_t r4 = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 4u * in_stride), v128)), 1);
+    int16x8_t r5 = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 5u * in_stride), v128)), 1);
+    int16x8_t r6 = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 6u * in_stride), v128)), 1);
+    int16x8_t r7 = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(vld1_u8(in_rows + 7u * in_stride), v128)), 1);
 
-    int32x4_t a0 = vmovl_s16(vget_low_s16(r0)), b0 = vmovl_s16(vget_high_s16(r0));
-    int32x4_t a1 = vmovl_s16(vget_low_s16(r1)), b1 = vmovl_s16(vget_high_s16(r1));
-    int32x4_t a2 = vmovl_s16(vget_low_s16(r2)), b2 = vmovl_s16(vget_high_s16(r2));
-    int32x4_t a3 = vmovl_s16(vget_low_s16(r3)), b3 = vmovl_s16(vget_high_s16(r3));
-    int32x4_t a4 = vmovl_s16(vget_low_s16(r4)), b4 = vmovl_s16(vget_high_s16(r4));
-    int32x4_t a5 = vmovl_s16(vget_low_s16(r5)), b5 = vmovl_s16(vget_high_s16(r5));
-    int32x4_t a6 = vmovl_s16(vget_low_s16(r6)), b6 = vmovl_s16(vget_high_s16(r6));
-    int32x4_t a7 = vmovl_s16(vget_low_s16(r7)), b7 = vmovl_s16(vget_high_s16(r7));
+    /* 8-wide Pass 1 (horizontal FDCT across all 8 rows in ONE pass!) */
+    neon_transpose_8x8_s16(&r0, &r1, &r2, &r3, &r4, &r5, &r6, &r7);
+    neon_fdct_1d_8col_s16(&r0, &r1, &r2, &r3, &r4, &r5, &r6, &r7, 1);
 
-    /* Transpose rows into columns -> Pass 1 (horizontal FDCT across rows 0..3 & 4..7) */
-    neon_transpose_4x4_s32(&a0, &a1, &a2, &a3);
-    neon_transpose_4x4_s32(&b0, &b1, &b2, &b3);
-    neon_transpose_4x4_s32(&a4, &a5, &a6, &a7);
-    neon_transpose_4x4_s32(&b4, &b5, &b6, &b7);
+    /* 8-wide Pass 2 (vertical FDCT down all 8 columns in ONE pass!) */
+    neon_transpose_8x8_s16(&r0, &r1, &r2, &r3, &r4, &r5, &r6, &r7);
+    neon_fdct_1d_8col_s16(&r0, &r1, &r2, &r3, &r4, &r5, &r6, &r7, 2);
 
-    neon_fdct_1d_4col(&a0, &a1, &a2, &a3, &b0, &b1, &b2, &b3, 1);
-    neon_fdct_1d_4col(&a4, &a5, &a6, &a7, &b4, &b5, &b6, &b7, 1);
-
-    /* Transpose back -> Pass 2 (vertical FDCT down columns 0..3 & 4..7) */
-    neon_transpose_4x4_s32(&a0, &a1, &a2, &a3);
-    neon_transpose_4x4_s32(&b0, &b1, &b2, &b3);
-    neon_transpose_4x4_s32(&a4, &a5, &a6, &a7);
-    neon_transpose_4x4_s32(&b4, &b5, &b6, &b7);
-
-    neon_fdct_1d_4col(&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, 2);
-    neon_fdct_1d_4col(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, 2);
-
-    vst1q_s32(out_nat +  0, a0); vst1q_s32(out_nat +  4, b0);
-    vst1q_s32(out_nat +  8, a1); vst1q_s32(out_nat + 12, b1);
-    vst1q_s32(out_nat + 16, a2); vst1q_s32(out_nat + 20, b2);
-    vst1q_s32(out_nat + 24, a3); vst1q_s32(out_nat + 28, b3);
-    vst1q_s32(out_nat + 32, a4); vst1q_s32(out_nat + 36, b4);
-    vst1q_s32(out_nat + 40, a5); vst1q_s32(out_nat + 44, b5);
-    vst1q_s32(out_nat + 48, a6); vst1q_s32(out_nat + 52, b6);
-    vst1q_s32(out_nat + 56, a7); vst1q_s32(out_nat + 60, b7);
+    vst1q_s32(out_nat +  0, vmovl_s16(vget_low_s16(r0))); vst1q_s32(out_nat +  4, vmovl_s16(vget_high_s16(r0)));
+    vst1q_s32(out_nat +  8, vmovl_s16(vget_low_s16(r1))); vst1q_s32(out_nat + 12, vmovl_s16(vget_high_s16(r1)));
+    vst1q_s32(out_nat + 16, vmovl_s16(vget_low_s16(r2))); vst1q_s32(out_nat + 20, vmovl_s16(vget_high_s16(r2)));
+    vst1q_s32(out_nat + 24, vmovl_s16(vget_low_s16(r3))); vst1q_s32(out_nat + 28, vmovl_s16(vget_high_s16(r3)));
+    vst1q_s32(out_nat + 32, vmovl_s16(vget_low_s16(r4))); vst1q_s32(out_nat + 36, vmovl_s16(vget_high_s16(r4)));
+    vst1q_s32(out_nat + 40, vmovl_s16(vget_low_s16(r5))); vst1q_s32(out_nat + 44, vmovl_s16(vget_high_s16(r5)));
+    vst1q_s32(out_nat + 48, vmovl_s16(vget_low_s16(r6))); vst1q_s32(out_nat + 52, vmovl_s16(vget_high_s16(r6)));
+    vst1q_s32(out_nat + 56, vmovl_s16(vget_low_s16(r7))); vst1q_s32(out_nat + 60, vmovl_s16(vget_high_s16(r7)));
 #else
     int32_t ws[64];
 
@@ -861,6 +969,240 @@ done:
     return rc;
 }
 
+/* ---------------- Ultra HDR (ISO/IEC 21496-1 + GContainer XMP + MPF) Helpers ---------------- */
+
+#define UHDR_XMP_NS             "http://ns.adobe.com/xap/1.0/"
+#define UHDR_XMP_NS_LEN         29u /* includes NUL terminator */
+#define UHDR_ISO_NS             "urn:iso:std:iso:ts:21496:-1"
+#define UHDR_ISO_NS_LEN         28u /* includes NUL terminator */
+#define UHDR_PRIMARY_XMP_CAP    991u /* 2+29+991 = 1022 (even; matches native S9 0x00C9A0..0x00CDA0 so MPF TIFF is 8B-aligned at 0x00CDA8) */
+#define UHDR_GM_SCRATCH_OFF     0x80000u /* 512 KiB into 1 MiB DRAM scratch (below 992 KiB I/O buf) */
+#define UHDR_GM_SCRATCH_MIN     0xC0000u /* Require >= 768 KiB DRAM scratch */
+#define UHDR_GM_OUT_CAP_SCRATCH 98304u   /* 96 KiB compressed Gain Map JPEG cap in DRAM scratch */
+#define UHDR_GM_OUT_CAP_HEAP    65536u   /* 64 KiB compressed Gain Map JPEG cap on host heap */
+
+static size_t uhdr_append_str(char *dst, size_t cap, size_t pos, const char *s) {
+    while (*s != '\0' && pos < cap) {
+        dst[pos++] = *s++;
+    }
+    return pos;
+}
+
+static size_t uhdr_append_u32(char *dst, size_t cap, size_t pos, uint32_t v) {
+    char tmp[12];
+    size_t n = 0u;
+    do {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u && n < sizeof(tmp));
+    while (n > 0u && pos < cap) {
+        dst[pos++] = tmp[--n];
+    }
+    return pos;
+}
+
+static size_t uhdr_append_milli(char *dst, size_t cap, size_t pos, uint32_t milli) {
+    pos = uhdr_append_u32(dst, cap, pos, milli / 1000u);
+    if (pos < cap) dst[pos++] = '.';
+    uint32_t frac = milli % 1000u;
+    if (pos < cap) dst[pos++] = (char)('0' + ((frac / 100u) % 10u));
+    if (pos < cap) dst[pos++] = (char)('0' + ((frac / 10u) % 10u));
+    if (pos < cap) dst[pos++] = (char)('0' + (frac % 10u));
+    return pos;
+}
+
+static void uhdr_extract_xmp_about(const uint8_t *buf, size_t len, char out[48]) {
+    out[0] = '\0';
+    static const char k_needle[] = "rdf:about=\"";
+    const size_t nlen = sizeof(k_needle) - 1u;
+    if (!buf || len <= nlen) return;
+    for (size_t i = 0u; i + nlen < len; ++i) {
+        if (memcmp(buf + i, k_needle, nlen) == 0) {
+            size_t s = i + nlen;
+            size_t k = 0u;
+            while (s + k < len && k < 47u) {
+                char ch = (char)buf[s + k];
+                if (ch == '"' || ch == '<' || ch == '>' || (uint8_t)ch < 0x20u) break;
+                out[k++] = ch;
+            }
+            if (s + k < len && buf[s + k] == '"') {
+                out[k] = '\0';
+            } else {
+                out[0] = '\0';
+            }
+            return;
+        }
+    }
+}
+
+/*
+ * Write canonical GContainer + hdrgm:Version="1.0" Primary XMP wrapped in a Panasonic-compatible
+ * <?xpacket ...?> envelope with <xmp:Rating>0</xmp:Rating> into a fixed-length buffer [0..cap).
+ * Space padding goes inside the xpacket before <?xpacket end='w'?> so in-place patching never
+ * changes the APP1 segment length and Lumix Lab / PTP XMP scanners parse it cleanly.
+ */
+static void uhdr_format_primary_xmp(char *dst, size_t cap,
+                                    const char *about_opt,
+                                    uint32_t primary_pad, uint32_t gm_len) {
+    static const char k_xpacket_end[] = "<?xpacket end='w'?>";
+    const size_t end_len = sizeof(k_xpacket_end) - 1u;
+    const size_t body_cap = (cap > end_len) ? (cap - end_len) : 0u;
+    size_t p = 0u;
+    p = uhdr_append_str(dst, body_cap, p,
+        "<?xpacket begin='\xEF\xBB\xBF' id='W5M0MpCehiHzreSzNTczkc9d'?>"
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">"
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+        "<rdf:Description rdf:about=\"");
+    if (about_opt && about_opt[0] != '\0') {
+        p = uhdr_append_str(dst, body_cap, p, about_opt);
+    }
+    p = uhdr_append_str(dst, body_cap, p,
+        "\""
+        " xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\""
+        " xmlns:dc=\"http://purl.org/dc/elements/1.1/\""
+        " xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\""
+        " xmlns:Container=\"http://ns.google.com/photos/1.0/container/\""
+        " xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\""
+        " hdrgm:Version=\"1.0\">"
+        "<xmp:Rating>0</xmp:Rating>"
+        "<Container:Directory><rdf:Seq>"
+        "<rdf:li rdf:parseType=\"Resource\">"
+        "<Container:Item Item:Semantic=\"Primary\" Item:Mime=\"image/jpeg\" Item:Padding=\"");
+    p = uhdr_append_u32(dst, body_cap, p, primary_pad);
+    p = uhdr_append_str(dst, body_cap, p,
+        "\"/></rdf:li>"
+        "<rdf:li rdf:parseType=\"Resource\">"
+        "<Container:Item Item:Semantic=\"GainMap\" Item:Mime=\"image/jpeg\" Item:Length=\"");
+    p = uhdr_append_u32(dst, body_cap, p, gm_len);
+    p = uhdr_append_str(dst, body_cap, p,
+        "\"/></rdf:li>"
+        "</rdf:Seq></Container:Directory>"
+        "</rdf:Description></rdf:RDF></x:xmpmeta>");
+    while (p < body_cap) dst[p++] = ' ';
+    (void)uhdr_append_str(dst, cap, p, k_xpacket_end);
+}
+
+static size_t uhdr_format_gainmap_xmp(char *dst, size_t cap, uint32_t headroom_milli) {
+    size_t p = 0u;
+    p = uhdr_append_str(dst, cap, p,
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Adobe XMP Core 5.1.2\">"
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+        "<rdf:Description rdf:about=\"\""
+        " xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\""
+        " hdrgm:Version=\"1.0\""
+        " hdrgm:GainMapMin=\"0\""
+        " hdrgm:GainMapMax=\"");
+    p = uhdr_append_milli(dst, cap, p, headroom_milli);
+    p = uhdr_append_str(dst, cap, p,
+        "\""
+        " hdrgm:Gamma=\"1\""
+        " hdrgm:OffsetSDR=\"0.015625\""
+        " hdrgm:OffsetHDR=\"0.015625\""
+        " hdrgm:HDRCapacityMin=\"0\""
+        " hdrgm:HDRCapacityMax=\"");
+    p = uhdr_append_milli(dst, cap, p, headroom_milli);
+    p = uhdr_append_str(dst, cap, p,
+        "\""
+        " hdrgm:BaseRenditionIsHDR=\"False\"/>"
+        "</rdf:RDF></x:xmpmeta>");
+    return p;
+}
+
+static void uhdr_wr_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xFFu);
+}
+
+static void uhdr_wr_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)((v >> 16) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8) & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static void uhdr_wr_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void uhdr_wr_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void uhdr_build_iso21496_primary_app2(uint8_t out[36]) {
+    out[0] = 0xFFu; out[1] = 0xE2u;
+    uhdr_wr_be16(out + 2u, (uint16_t)(2u + UHDR_ISO_NS_LEN + 4u)); /* 34 = 0x0022 */
+    memcpy(out + 4u, UHDR_ISO_NS, UHDR_ISO_NS_LEN);
+    uhdr_wr_be16(out + 32u, 0u); /* minimum_version = 0 */
+    uhdr_wr_be16(out + 34u, 0u); /* writer_version  = 0 */
+}
+
+static void uhdr_build_iso21496_gainmap_app2(uint8_t out[93], uint32_t headroom_milli) {
+    out[0] = 0xFFu; out[1] = 0xE2u;
+    uhdr_wr_be16(out + 2u, (uint16_t)(2u + UHDR_ISO_NS_LEN + 61u)); /* 91 = 0x005B */
+    memcpy(out + 4u, UHDR_ISO_NS, UHDR_ISO_NS_LEN);
+    uint8_t *q = out + 4u + UHDR_ISO_NS_LEN;
+    uhdr_wr_be16(q + 0u, 0u);              /* minimum_version = 0 */
+    uhdr_wr_be16(q + 2u, 0u);              /* writer_version  = 0 */
+    q[4] = 0x40u;                          /* single-channel (bit7=0), use_base_colour_space (bit6=1) */
+    uhdr_wr_be32(q + 5u,  0u);             /* base_hdr_headroom_n = 0 */
+    uhdr_wr_be32(q + 9u,  1u);             /* base_hdr_headroom_d = 1 */
+    uhdr_wr_be32(q + 13u, headroom_milli); /* alternate_hdr_headroom_n */
+    uhdr_wr_be32(q + 17u, 1000u);          /* alternate_hdr_headroom_d */
+    /* Channel 0 (5 rational pairs = 40 bytes) */
+    uhdr_wr_be32(q + 21u, 0u);             /* gain_map_min_n = 0 */
+    uhdr_wr_be32(q + 25u, 1u);             /* gain_map_min_d = 1 */
+    uhdr_wr_be32(q + 29u, headroom_milli); /* gain_map_max_n */
+    uhdr_wr_be32(q + 33u, 1000u);          /* gain_map_max_d */
+    uhdr_wr_be32(q + 37u, 1u);             /* gamma_n = 1 */
+    uhdr_wr_be32(q + 41u, 1u);             /* gamma_d = 1 */
+    uhdr_wr_be32(q + 45u, 1u);             /* base_offset_n = 1 */
+    uhdr_wr_be32(q + 49u, 64u);            /* base_offset_d = 64 (0.015625) */
+    uhdr_wr_be32(q + 53u, 1u);             /* alternate_offset_n = 1 */
+    uhdr_wr_be32(q + 57u, 64u);            /* alternate_offset_d = 64 (0.015625) */
+}
+
+/* Build little-endian ('II') CIPA DC-007 APP2 MPF segment matching native DC-S9 for 2 or 3 images. */
+static uint32_t uhdr_build_mpf_app2(uint8_t out[112], uint32_t num_entries,
+                                    uint32_t attr0, uint32_t attr1, uint32_t attr2) {
+    uint32_t tiff_len = 50u + 16u * num_entries;
+    uint32_t seg_len  = 2u + 4u + tiff_len;
+    memset(out, 0, 2u + seg_len);
+    out[0] = 0xFFu; out[1] = 0xE2u;
+    uhdr_wr_be16(out + 2u, (uint16_t)seg_len);
+    out[4] = 'M'; out[5] = 'P'; out[6] = 'F'; out[7] = 0u;
+    uint8_t *t = out + 8u; /* mpf_tiff_off = seg_start + 8 */
+    t[0] = 'I'; t[1] = 'I'; t[2] = 42u; t[3] = 0u;
+    uhdr_wr_le32(t + 4u, 8u); /* IFD0 at TIFF + 8 */
+    uint8_t *ifd = t + 8u;
+    uhdr_wr_le16(ifd + 0u, 3u); /* 3 tags */
+    /* Tag 0xB000: MPFVersion "0100" */
+    uhdr_wr_le16(ifd + 2u, 0xB000u); uhdr_wr_le16(ifd + 4u, 7u);
+    uhdr_wr_le32(ifd + 6u, 4u);
+    ifd[10] = '0'; ifd[11] = '1'; ifd[12] = '0'; ifd[13] = '0';
+    /* Tag 0xB001: NumberOfImages */
+    uhdr_wr_le16(ifd + 14u, 0xB001u); uhdr_wr_le16(ifd + 16u, 4u);
+    uhdr_wr_le32(ifd + 18u, 1u);      uhdr_wr_le32(ifd + 22u, num_entries);
+    /* Tag 0xB002: MPEntry array at TIFF + 50 */
+    uhdr_wr_le16(ifd + 26u, 0xB002u); uhdr_wr_le16(ifd + 28u, 7u);
+    uhdr_wr_le32(ifd + 30u, 16u * num_entries);
+    uhdr_wr_le32(ifd + 34u, 50u);
+    /* Next IFD offset = 0 */
+    uhdr_wr_le32(ifd + 38u, 0u);
+    uint32_t attrs[3] = { attr0, attr1, attr2 };
+    for (uint32_t i = 0u; i < num_entries && i < 3u; ++i) {
+        uhdr_wr_le32(t + 50u + 16u * i, attrs[i]);
+    }
+    /* Match native DC-S9: if E0 has Dependent Parent flag and E1 is Large Thumbnail, set dep1 = 2 */
+    if (num_entries >= 3u && (attr0 & 0x80000000u) != 0u) {
+        uhdr_wr_le16(t + 50u + 12u, 2u);
+    }
+    return 2u + seg_len;
+}
+
 void s9_jpeg_apply_mpf_patch_mem(uint8_t *first_chunk,
                                  size_t chunk_len,
                                  const s9_jpeg_mpf_patch_t *patch) {
@@ -874,18 +1216,38 @@ void s9_jpeg_apply_mpf_patch_mem(uint8_t *first_chunk,
     if ((size_t)patch->entry1_off_off + 4u <= chunk_len) {
         wr_tiff32(first_chunk + patch->entry1_off_off, patch->entry1_off_val, patch->little_endian);
     }
+    if (patch->has_entry2) {
+        if ((size_t)patch->entry2_size_off + 4u <= chunk_len) {
+            wr_tiff32(first_chunk + patch->entry2_size_off, patch->entry2_size_val, patch->little_endian);
+        }
+        if ((size_t)patch->entry2_off_off + 4u <= chunk_len) {
+            wr_tiff32(first_chunk + patch->entry2_off_off, patch->entry2_off_val, patch->little_endian);
+        }
+    }
+    if (patch->has_xmp_gc && patch->xmp_body_cap > 0u &&
+        (size_t)patch->xmp_body_off + (size_t)patch->xmp_body_cap <= chunk_len) {
+        uhdr_format_primary_xmp((char *)(first_chunk + patch->xmp_body_off),
+                                (size_t)patch->xmp_body_cap,
+                                patch->xmp_about,
+                                patch->xmp_primary_pad,
+                                patch->xmp_gainmap_len);
+    }
 }
 
 /* ---------------- Streaming Baseline JPEG Decoder ---------------- */
 
 typedef struct jpeg_huff_dec {
     uint16_t fast_lut[256]; /* (len << 8) | sym for codes <= 8 bits; 0 if > 8 bits */
-    int16_t  fast_ac[512];  /* 9-bit AC combined (signed_val<<8)|(r<<4)|tot_bits */
     int32_t  maxcode[18];
     int32_t  valoffset[18];
     uint8_t  huffval[256];
     bool     valid;
 } jpeg_huff_dec_t;
+
+typedef struct jpeg_huff_ac_dec {
+    jpeg_huff_dec_t base;
+    int16_t  fast_ac[1024]; /* 10-bit AC combined (signed_val<<8)|(r<<4)|tot_bits */
+} jpeg_huff_ac_dec_t;
 
 typedef struct jpeg_comp {
     uint8_t id;
@@ -897,18 +1259,23 @@ typedef struct jpeg_comp {
     int32_t dc_pred;
 } jpeg_comp_t;
 
-#define JPEG_DEC_RBUF 8192U
+#define JPEG_DEC_RBUF 4096U
+#define JPEG_DEC_SCRATCH_RBUF_OFF 0xA0000u /* 640 KiB into 1 MiB DRAM scratch (3 x 64 KiB = 192 KiB) */
+#define JPEG_DEC_SCRATCH_RBUF_SZ  0x10000u /* 64 KiB per decoder when DRAM scratch is available */
 
 typedef struct jpeg_stream_dec {
     s9_io_t *io;
     int64_t  end_pos;       /* Optional sub-stream end offset (0 = unbounded) */
-    uint8_t  rbuf[JPEG_DEC_RBUF];
+    uint8_t *rbuf;          /* Points to rbuf_inline or 64 KiB DRAM scratch read buffer */
+    uint32_t rbuf_cap;
+    uint8_t  rbuf_inline[JPEG_DEC_RBUF];
     uint32_t rpos;
     uint32_t rlen;
     uint64_t bitbuf;
     int      bitcnt;
     bool     hit_marker;
     uint8_t  pending_marker;
+    bool     fast_chroma_dc; /* Fast Fuse: DC-only decode for non-anchor Cb/Cr blocks */
 
     uint32_t width;
     uint32_t height;
@@ -920,14 +1287,16 @@ typedef struct jpeg_stream_dec {
     uint32_t mcus_until_restart;
 
     uint16_t qt_zz[4][64];
-    jpeg_huff_dec_t dc_huff[4];
-    jpeg_huff_dec_t ac_huff[4];
+    jpeg_huff_dec_t    dc_huff[4];
+    jpeg_huff_ac_dec_t ac_huff[4];
     jpeg_comp_t comps[3];
     int16_t  coef_buf[64];
 } jpeg_stream_dec_t;
 
-static void build_huff_dec(jpeg_huff_dec_t *h, const uint8_t bits[16], const uint8_t *vals, uint32_t nvals) {
+static void build_huff_dec(jpeg_huff_dec_t *h, int16_t *fast_ac,
+                           const uint8_t bits[16], const uint8_t *vals, uint32_t nvals) {
     memset(h, 0, sizeof(*h));
+    if (fast_ac) memset(fast_ac, 0, 1024u * sizeof(int16_t));
     memcpy(h->huffval, vals, nvals);
     uint32_t code = 0u;
     uint32_t p = 0u;
@@ -947,29 +1316,29 @@ static void build_huff_dec(jpeg_huff_dec_t *h, const uint8_t bits[16], const uin
                         h->fast_lut[pad + k] = entry;
                     }
                 }
-                /* Populate 9-bit combined AC + signed-extend LUT */
-                if (l <= 9) {
+                /* Populate 10-bit combined AC + signed-extend LUT (AC tables only) */
+                if (fast_ac && l <= 10) {
                     int r = (sym >> 4) & 15;
                     int ssss = sym & 15;
                     if (ssss == 0 && (sym == 0x00u || sym == 0xF0u)) {
-                        uint32_t pad9 = code << (9 - l);
-                        uint32_t span9 = 1u << (9 - l);
+                        uint32_t pad10 = code << (10 - l);
+                        uint32_t span10 = 1u << (10 - l);
                         int16_t ac_ent = (int16_t)((r << 4) | l);
-                        for (uint32_t k = 0u; k < span9; ++k) {
-                            h->fast_ac[pad9 + k] = ac_ent;
+                        for (uint32_t k = 0u; k < span10; ++k) {
+                            fast_ac[pad10 + k] = ac_ent;
                         }
-                    } else if (ssss >= 1 && ssss <= 7 && (l + ssss) <= 9) {
+                    } else if (ssss >= 1 && ssss <= 7 && (l + ssss) <= 10) {
                         int tot = l + ssss;
                         uint32_t half = 1u << (ssss - 1);
                         for (uint32_t vb = 0u; vb < (1u << ssss); ++vb) {
                             int32_t sval = (vb < half) ? ((int32_t)vb + (-1 << ssss) + 1) : (int32_t)vb;
                             uint32_t pref = (code << ssss) | vb;
-                            uint32_t pad9 = pref << (9 - tot);
-                            uint32_t span9 = 1u << (9 - tot);
+                            uint32_t pad10 = pref << (10 - tot);
+                            uint32_t span10 = 1u << (10 - tot);
                             int16_t ac_ent = (int16_t)(((uint16_t)(uint8_t)(int8_t)sval << 8) |
                                                        ((uint16_t)r << 4) | (uint16_t)tot);
-                            for (uint32_t k = 0u; k < span9; ++k) {
-                                h->fast_ac[pad9 + k] = ac_ent;
+                            for (uint32_t k = 0u; k < span10; ++k) {
+                                fast_ac[pad10 + k] = ac_ent;
                             }
                         }
                     }
@@ -983,9 +1352,19 @@ static void build_huff_dec(jpeg_huff_dec_t *h, const uint8_t bits[16], const uin
     h->valid = true;
 }
 
+static void jpeg_dec_set_rbuf(jpeg_stream_dec_t *d, uint8_t *buf, uint32_t cap) {
+    if (!buf || cap < JPEG_DEC_RBUF) return;
+    uint32_t rem = (d->rlen > d->rpos) ? (d->rlen - d->rpos) : 0u;
+    if (rem > 0u) memcpy(buf, d->rbuf + d->rpos, rem);
+    d->rbuf = buf;
+    d->rbuf_cap = cap;
+    d->rpos = 0u;
+    d->rlen = rem;
+}
+
 static int dec_next_raw_byte(jpeg_stream_dec_t *d) {
     if (d->rpos >= d->rlen) {
-        size_t req = JPEG_DEC_RBUF;
+        size_t req = d->rbuf_cap ? (size_t)d->rbuf_cap : (size_t)JPEG_DEC_RBUF;
         if (d->end_pos > 0 && d->io->tell) {
             int64_t cur = d->io->tell(d->io->ctx);
             if (cur >= d->end_pos) return -1;
@@ -1097,31 +1476,34 @@ static void dec_handle_restart(jpeg_stream_dec_t *d) {
 
 static int dec_block_8x8(jpeg_stream_dec_t *d, jpeg_comp_t *c, uint8_t *out_rows, uint32_t stride) {
     const uint16_t *qt = d->qt_zz[c->qt_id & 3u];
-    const jpeg_huff_dec_t *hdc = &d->dc_huff[c->dc_id & 3u];
-    const jpeg_huff_dec_t *hac = &d->ac_huff[c->ac_id & 3u];
+    const jpeg_huff_dec_t    *hdc = &d->dc_huff[c->dc_id & 3u];
+    const jpeg_huff_ac_dec_t *hac = &d->ac_huff[c->ac_id & 3u];
 
     uint64_t bitbuf = d->bitbuf;
     int      bitcnt = d->bitcnt;
+    const uint8_t *rbuf = d->rbuf;
+    size_t   rpos   = d->rpos;
+    size_t   rlen   = d->rlen;
 
     #define SYNC_REFILL_24() do { \
         if (bitcnt < 16) { \
-            if (d->rpos + 4u <= d->rlen && !d->hit_marker) { \
-                const uint8_t *rp_ = d->rbuf + d->rpos; \
-                uint32_t w32_ = ((uint32_t)rp_[0] << 24) | ((uint32_t)rp_[1] << 16) | \
-                                ((uint32_t)rp_[2] << 8)  | (uint32_t)rp_[3]; \
+            if (rpos + 4u <= rlen && !d->hit_marker) { \
+                uint32_t w32_; \
+                memcpy(&w32_, rbuf + rpos, 4u); \
+                w32_ = s9_bswap32(w32_); \
                 if (((~w32_ - 0x01010101u) & w32_ & 0x80808080u) == 0u) { \
                     bitbuf = (bitbuf << 32) | (uint64_t)w32_; \
                     bitcnt += 32; \
-                    d->rpos += 4u; \
+                    rpos += 4u; \
                 } else { \
-                    d->bitbuf = bitbuf; d->bitcnt = bitcnt; \
+                    d->rpos = rpos; d->bitbuf = bitbuf; d->bitcnt = bitcnt; \
                     dec_fill_bits(d, 24); \
-                    bitbuf = d->bitbuf; bitcnt = d->bitcnt; \
+                    rpos = d->rpos; rlen = d->rlen; bitbuf = d->bitbuf; bitcnt = d->bitcnt; \
                 } \
             } else { \
-                d->bitbuf = bitbuf; d->bitcnt = bitcnt; \
+                d->rpos = rpos; d->bitbuf = bitbuf; d->bitcnt = bitcnt; \
                 dec_fill_bits(d, 24); \
-                bitbuf = d->bitbuf; bitcnt = d->bitcnt; \
+                rpos = d->rpos; rlen = d->rlen; bitbuf = d->bitbuf; bitcnt = d->bitcnt; \
             } \
         } \
     } while (0)
@@ -1134,11 +1516,11 @@ static int dec_block_8x8(jpeg_stream_dec_t *d, jpeg_comp_t *c, uint8_t *out_rows
         bitcnt -= (int)(fdc >> 8);
         s = (int)(fdc & 0xFFu);
     } else {
-        d->bitbuf = bitbuf; d->bitcnt = bitcnt;
+        d->rpos = rpos; d->bitbuf = bitbuf; d->bitcnt = bitcnt;
         s = dec_huff_sym(d, hdc);
-        bitbuf = d->bitbuf; bitcnt = d->bitcnt;
+        rpos = d->rpos; rlen = d->rlen; bitbuf = d->bitbuf; bitcnt = d->bitcnt;
     }
-    if (s < 0 || s > 15) { d->bitbuf = bitbuf; d->bitcnt = bitcnt; return S9_ERR_FORMAT; }
+    if (s < 0 || s > 15) { d->rpos = rpos; d->bitbuf = bitbuf; d->bitcnt = bitcnt; return S9_ERR_FORMAT; }
     if (s != 0) {
         SYNC_REFILL_24();
         bitcnt -= s;
@@ -1150,37 +1532,59 @@ static int dec_block_8x8(jpeg_stream_dec_t *d, jpeg_comp_t *c, uint8_t *out_rows
 
     /* 2) Fast-check immediate EOB before touching coef_buf or running IDCT! */
     SYNC_REFILL_24();
-    int16_t ac0 = hac->fast_ac[(bitbuf >> (bitcnt - 9)) & 511u];
+    int16_t ac0 = hac->fast_ac[(bitbuf >> (bitcnt - 10)) & 1023u];
     if (ac0 != 0 && (ac0 >> 8) == 0 && ((ac0 >> 4) & 15) == 0) {
         bitcnt -= (ac0 & 15);
+        d->rpos   = rpos;
         d->bitbuf = bitbuf;
         d->bitcnt = bitcnt;
         uint8_t dc_px = clamp_u8(128 + (((int32_t)dc_deq + 4) >> 3));
-        uint64_t pat = (uint64_t)dc_px * 0x0101010101010101ULL;
         for (uint32_t r = 0u; r < 8u; ++r) {
+#if S9_JPEG_NEON
+            vst1_u8(out_rows + r * stride, vdup_n_u8(dc_px));
+#else
+            uint64_t pat = (uint64_t)dc_px * 0x0101010101010101ULL;
             memcpy(out_rows + r * stride, &pat, 8u);
+#endif
         }
         return S9_OK;
     }
 
     int16_t *coef = d->coef_buf;
+#if S9_JPEG_NEON
+    {
+        int16x8_t vz = vdupq_n_s16(0);
+        vst1q_s16(coef +  0, vz); vst1q_s16(coef +  8, vz);
+        vst1q_s16(coef + 16, vz); vst1q_s16(coef + 24, vz);
+        vst1q_s16(coef + 32, vz); vst1q_s16(coef + 40, vz);
+        vst1q_s16(coef + 48, vz); vst1q_s16(coef + 56, vz);
+    }
+    uint8_t zz_or = 0u;
+#else
     memset(coef, 0, sizeof(d->coef_buf));
-    coef[0] = dc_deq;
     uint8_t col_mask = 1u;
+    uint8_t row_mask = 1u;
+#endif
+    coef[0] = dc_deq;
 
-    /* 3) Register-cached 9-bit combined AC Huffman + value loop */
+    /* 3) Register-cached 10-bit combined AC Huffman + value loop */
     for (int k = 1; k < 64; ++k) {
         SYNC_REFILL_24();
-        int16_t ac_ent = hac->fast_ac[(bitbuf >> (bitcnt - 9)) & 511u];
+        int16_t ac_ent = hac->fast_ac[(bitbuf >> (bitcnt - 10)) & 1023u];
         if (ac_ent != 0) {
             bitcnt -= (ac_ent & 15);
             int32_t val = (int32_t)(ac_ent >> 8);
             int r = (ac_ent >> 4) & 15;
             if (val != 0) {
                 k += r;
-                if (k >= 64) { d->bitbuf = bitbuf; d->bitcnt = bitcnt; return S9_ERR_FORMAT; }
+                if (k >= 64) { d->rpos = rpos; d->bitbuf = bitbuf; d->bitcnt = bitcnt; return S9_ERR_FORMAT; }
                 uint8_t zz = k_zigzag[k];
+#if S9_JPEG_NEON
+                zz_or |= zz;
+#else
                 col_mask |= (uint8_t)(1u << (zz & 7u));
+                row_mask |= (uint8_t)(1u << (zz >> 3));
+#endif
                 coef[zz] = (int16_t)(val * (int32_t)qt[k]);
                 continue;
             }
@@ -1191,30 +1595,40 @@ static int dec_block_8x8(jpeg_stream_dec_t *d, jpeg_comp_t *c, uint8_t *out_rows
             break; /* EOB */
         }
 
-        /* Fallback (>9 total bits) */
-        d->bitbuf = bitbuf; d->bitcnt = bitcnt;
-        int rs = dec_huff_sym(d, hac);
+        /* Fallback (>10 total bits) */
+        d->rpos = rpos; d->bitbuf = bitbuf; d->bitcnt = bitcnt;
+        int rs = dec_huff_sym(d, &hac->base);
         if (rs < 0) return S9_ERR_FORMAT;
         int r = rs >> 4;
         int ssss = rs & 15;
         if (ssss == 0) {
-            bitbuf = d->bitbuf; bitcnt = d->bitcnt;
+            rpos = d->rpos; rlen = d->rlen; bitbuf = d->bitbuf; bitcnt = d->bitcnt;
             if (r == 15) { k += 15; continue; }
             break;
         }
         k += r;
         if (k >= 64) return S9_ERR_FORMAT;
         int32_t ac = dec_receive_extend(d, ssss);
-        bitbuf = d->bitbuf; bitcnt = d->bitcnt;
+        rpos = d->rpos; rlen = d->rlen; bitbuf = d->bitbuf; bitcnt = d->bitcnt;
         uint8_t zz = k_zigzag[k];
+#if S9_JPEG_NEON
+        zz_or |= zz;
+#else
         col_mask |= (uint8_t)(1u << (zz & 7u));
+        row_mask |= (uint8_t)(1u << (zz >> 3));
+#endif
         coef[zz] = (int16_t)(ac * (int32_t)qt[k]);
     }
     #undef SYNC_REFILL_24
 
+    d->rpos   = rpos;
     d->bitbuf = bitbuf;
     d->bitcnt = bitcnt;
-    jpeg_idct_8x8(coef, col_mask, out_rows, stride);
+#if S9_JPEG_NEON
+    jpeg_idct_8x8(coef, zz_or, out_rows, stride);
+#else
+    jpeg_idct_8x8(coef, col_mask, row_mask, out_rows, stride);
+#endif
     return S9_OK;
 }
 
@@ -1223,30 +1637,33 @@ static int dec_block_8x8(jpeg_stream_dec_t *d, jpeg_comp_t *c, uint8_t *out_rows
  * WITHOUT memset(coef) or 2D IDCT — ~15x faster than full decode for ROI seeking!).
  */
 static int skip_block_8x8(jpeg_stream_dec_t *d, jpeg_comp_t *c) {
-    const jpeg_huff_dec_t *hdc = &d->dc_huff[c->dc_id & 3u];
-    const jpeg_huff_dec_t *hac = &d->ac_huff[c->ac_id & 3u];
+    const jpeg_huff_dec_t    *hdc = &d->dc_huff[c->dc_id & 3u];
+    const jpeg_huff_ac_dec_t *hac = &d->ac_huff[c->ac_id & 3u];
     uint64_t bitbuf = d->bitbuf;
     int      bitcnt = d->bitcnt;
+    const uint8_t *rbuf = d->rbuf;
+    size_t   rpos   = d->rpos;
+    size_t   rlen   = d->rlen;
 
     #define SKIP_REFILL_24() do { \
         if (bitcnt < 16) { \
-            if (d->rpos + 4u <= d->rlen && !d->hit_marker) { \
-                const uint8_t *rp_ = d->rbuf + d->rpos; \
-                uint32_t w32_ = ((uint32_t)rp_[0] << 24) | ((uint32_t)rp_[1] << 16) | \
-                                ((uint32_t)rp_[2] << 8)  | (uint32_t)rp_[3]; \
+            if (rpos + 4u <= rlen && !d->hit_marker) { \
+                uint32_t w32_; \
+                memcpy(&w32_, rbuf + rpos, 4u); \
+                w32_ = s9_bswap32(w32_); \
                 if (((~w32_ - 0x01010101u) & w32_ & 0x80808080u) == 0u) { \
                     bitbuf = (bitbuf << 32) | (uint64_t)w32_; \
                     bitcnt += 32; \
-                    d->rpos += 4u; \
+                    rpos += 4u; \
                 } else { \
-                    d->bitbuf = bitbuf; d->bitcnt = bitcnt; \
+                    d->rpos = rpos; d->bitbuf = bitbuf; d->bitcnt = bitcnt; \
                     dec_fill_bits(d, 24); \
-                    bitbuf = d->bitbuf; bitcnt = d->bitcnt; \
+                    rpos = d->rpos; rlen = d->rlen; bitbuf = d->bitbuf; bitcnt = d->bitcnt; \
                 } \
             } else { \
-                d->bitbuf = bitbuf; d->bitcnt = bitcnt; \
+                d->rpos = rpos; d->bitbuf = bitbuf; d->bitcnt = bitcnt; \
                 dec_fill_bits(d, 24); \
-                bitbuf = d->bitbuf; bitcnt = d->bitcnt; \
+                rpos = d->rpos; rlen = d->rlen; bitbuf = d->bitbuf; bitcnt = d->bitcnt; \
             } \
         } \
     } while (0)
@@ -1258,11 +1675,11 @@ static int skip_block_8x8(jpeg_stream_dec_t *d, jpeg_comp_t *c) {
         bitcnt -= (int)(fdc >> 8);
         s = (int)(fdc & 0xFFu);
     } else {
-        d->bitbuf = bitbuf; d->bitcnt = bitcnt;
+        d->rpos = rpos; d->bitbuf = bitbuf; d->bitcnt = bitcnt;
         s = dec_huff_sym(d, hdc);
-        bitbuf = d->bitbuf; bitcnt = d->bitcnt;
+        rpos = d->rpos; rlen = d->rlen; bitbuf = d->bitbuf; bitcnt = d->bitcnt;
     }
-    if (s < 0 || s > 15) { d->bitbuf = bitbuf; d->bitcnt = bitcnt; return S9_ERR_FORMAT; }
+    if (s < 0 || s > 15) { d->rpos = rpos; d->bitbuf = bitbuf; d->bitcnt = bitcnt; return S9_ERR_FORMAT; }
     if (s != 0) {
         SKIP_REFILL_24();
         bitcnt -= s;
@@ -1273,44 +1690,64 @@ static int skip_block_8x8(jpeg_stream_dec_t *d, jpeg_comp_t *c) {
 
     for (int k = 1; k < 64; ++k) {
         SKIP_REFILL_24();
-        int16_t ac_ent = hac->fast_ac[(bitbuf >> (bitcnt - 9)) & 511u];
+        int16_t ac_ent = hac->fast_ac[(bitbuf >> (bitcnt - 10)) & 1023u];
         if (ac_ent != 0) {
             bitcnt -= (ac_ent & 15);
             int32_t val = (int32_t)(ac_ent >> 8);
             int r = (ac_ent >> 4) & 15;
             if (val != 0) {
                 k += r;
-                if (k >= 64) { d->bitbuf = bitbuf; d->bitcnt = bitcnt; return S9_ERR_FORMAT; }
+                if (k >= 64) { d->rpos = rpos; d->bitbuf = bitbuf; d->bitcnt = bitcnt; return S9_ERR_FORMAT; }
                 continue;
             }
             if (r == 15) { k += 15; continue; }
             break;
         }
-        d->bitbuf = bitbuf; d->bitcnt = bitcnt;
-        int rs = dec_huff_sym(d, hac);
+        d->rpos = rpos; d->bitbuf = bitbuf; d->bitcnt = bitcnt;
+        int rs = dec_huff_sym(d, &hac->base);
         if (rs < 0) return S9_ERR_FORMAT;
         int r = rs >> 4;
         int ssss = rs & 15;
         if (ssss == 0) {
-            bitbuf = d->bitbuf; bitcnt = d->bitcnt;
+            rpos = d->rpos; rlen = d->rlen; bitbuf = d->bitbuf; bitcnt = d->bitcnt;
             if (r == 15) { k += 15; continue; }
             break;
         }
         k += r;
         if (k >= 64) return S9_ERR_FORMAT;
         (void)dec_receive_extend(d, ssss);
-        bitbuf = d->bitbuf; bitcnt = d->bitcnt;
+        rpos = d->rpos; rlen = d->rlen; bitbuf = d->bitbuf; bitcnt = d->bitcnt;
     }
     #undef SKIP_REFILL_24
 
+    d->rpos   = rpos;
     d->bitbuf = bitbuf;
     d->bitcnt = bitcnt;
+    return S9_OK;
+}
+
+/* Fast DC-only 8x8 decode for non-anchor chroma in Fast Fuse (skips AC dequant + 2D IDCT). */
+static int dec_block_dc_only(jpeg_stream_dec_t *d, jpeg_comp_t *c, uint8_t *out_rows, uint32_t stride) {
+    int rc = skip_block_8x8(d, c);
+    if (rc != S9_OK) return rc;
+    int32_t dc_deq = c->dc_pred * (int32_t)d->qt_zz[c->qt_id & 3u][0];
+    uint8_t dc_px = clamp_u8(128 + ((dc_deq + 4) >> 3));
+    for (uint32_t r = 0u; r < 8u; ++r) {
+#if S9_JPEG_NEON
+        vst1_u8(out_rows + r * stride, vdup_n_u8(dc_px));
+#else
+        uint64_t pat = (uint64_t)dc_px * 0x0101010101010101ULL;
+        memcpy(out_rows + r * stride, &pat, 8u);
+#endif
+    }
     return S9_OK;
 }
 
 static int jpeg_dec_open_at(jpeg_stream_dec_t *d, s9_io_t *io, int64_t start_off, int64_t max_bytes) {
     memset(d, 0, sizeof(*d));
     d->io = io;
+    d->rbuf = d->rbuf_inline;
+    d->rbuf_cap = JPEG_DEC_RBUF;
     d->end_pos = (max_bytes > 0) ? (start_off + max_bytes) : 0;
     if (io->seek(io->ctx, start_off, S9_SEEK_SET) != 0) return S9_ERR_IO;
 
@@ -1318,10 +1755,10 @@ static int jpeg_dec_open_at(jpeg_stream_dec_t *d, s9_io_t *io, int64_t start_off
     if (b0 != 0xFF || b1 != 0xD8) return S9_ERR_FORMAT;
 
     /* Install ISO default Huffman tables in case a stream omits DHT */
-    build_huff_dec(&d->dc_huff[0], k_bits_dc_lum, k_val_dc_lum, sizeof(k_val_dc_lum));
-    build_huff_dec(&d->dc_huff[1], k_bits_dc_chr, k_val_dc_chr, sizeof(k_val_dc_chr));
-    build_huff_dec(&d->ac_huff[0], k_bits_ac_lum, k_val_ac_lum, sizeof(k_val_ac_lum));
-    build_huff_dec(&d->ac_huff[1], k_bits_ac_chr, k_val_ac_chr, sizeof(k_val_ac_chr));
+    build_huff_dec(&d->dc_huff[0], NULL, k_bits_dc_lum, k_val_dc_lum, sizeof(k_val_dc_lum));
+    build_huff_dec(&d->dc_huff[1], NULL, k_bits_dc_chr, k_val_dc_chr, sizeof(k_val_dc_chr));
+    build_huff_dec(&d->ac_huff[0].base, d->ac_huff[0].fast_ac, k_bits_ac_lum, k_val_ac_lum, sizeof(k_val_ac_lum));
+    build_huff_dec(&d->ac_huff[1].base, d->ac_huff[1].fast_ac, k_bits_ac_chr, k_val_ac_chr, sizeof(k_val_ac_chr));
 
     bool got_sof = false;
     for (;;) {
@@ -1378,8 +1815,12 @@ static int jpeg_dec_open_at(jpeg_stream_dec_t *d, s9_io_t *io, int64_t start_off
                     vals[i] = (uint8_t)dec_next_raw_byte(d);
                 }
                 rem -= sum;
-                jpeg_huff_dec_t *dst = ((tc_th >> 4) != 0) ? &d->ac_huff[tc_th & 3] : &d->dc_huff[tc_th & 3];
-                build_huff_dec(dst, bits, vals, sum);
+                if ((tc_th >> 4) != 0) {
+                    jpeg_huff_ac_dec_t *dst = &d->ac_huff[tc_th & 3];
+                    build_huff_dec(&dst->base, dst->fast_ac, bits, vals, sum);
+                } else {
+                    build_huff_dec(&d->dc_huff[tc_th & 3], NULL, bits, vals, sum);
+                }
             }
         } else if (c == 0xDD) { /* DRI */
             if (rem >= 2u) {
@@ -1474,10 +1915,9 @@ static inline uint8_t *strip_cr(const yuv422_strip8_t *s, uint32_t r) {
 }
 
 #if defined(__GNUC__) || defined(__clang__)
-static __attribute__((noinline)) int jpeg_dec_read_strip8(jpeg_stream_dec_t *d, const yuv422_strip8_t *dst) {
-#else
-static int jpeg_dec_read_strip8(jpeg_stream_dec_t *d, const yuv422_strip8_t *dst) {
+__attribute__((noinline))
 #endif
+static int jpeg_dec_read_strip8(jpeg_stream_dec_t *d, const yuv422_strip8_t *dst, const uint8_t *skip) {
     uint8_t blk_cb[64], blk_cr[64], blk_y[64];
     uint32_t step_x = (d->max_h == 2u) ? 16u : 8u;
 
@@ -1491,11 +1931,23 @@ static int jpeg_dec_read_strip8(jpeg_stream_dec_t *d, const yuv422_strip8_t *dst
 
         uint32_t x0 = mc * step_x;
         if (d->max_h == 2u && d->max_v == 1u) {
+            if (skip && (skip[mc >> 3] & (1u << (mc & 7u)))) {
+                if (skip_block_8x8(d, &d->comps[0]) != S9_OK ||
+                    skip_block_8x8(d, &d->comps[0]) != S9_OK ||
+                    skip_block_8x8(d, &d->comps[1]) != S9_OK ||
+                    skip_block_8x8(d, &d->comps[2]) != S9_OK) return S9_ERR_FORMAT;
+                continue;
+            }
             /* Native Panasonic S9 4:2:2: Y0, Y1, Cb, Cr -> zero-copy into strip! */
             if (dec_block_8x8(d, &d->comps[0], strip_y(dst, 0u) + x0,       dst->pitch_w) != S9_OK) return S9_ERR_FORMAT;
             if (dec_block_8x8(d, &d->comps[0], strip_y(dst, 0u) + x0 + 8u,  dst->pitch_w) != S9_OK) return S9_ERR_FORMAT;
-            if (dec_block_8x8(d, &d->comps[1], strip_cb(dst, 0u) + (x0 >> 1), dst->pitch_w >> 1) != S9_OK) return S9_ERR_FORMAT;
-            if (dec_block_8x8(d, &d->comps[2], strip_cr(dst, 0u) + (x0 >> 1), dst->pitch_w >> 1) != S9_OK) return S9_ERR_FORMAT;
+            if (d->fast_chroma_dc) {
+                if (dec_block_dc_only(d, &d->comps[1], strip_cb(dst, 0u) + (x0 >> 1), dst->pitch_w >> 1) != S9_OK) return S9_ERR_FORMAT;
+                if (dec_block_dc_only(d, &d->comps[2], strip_cr(dst, 0u) + (x0 >> 1), dst->pitch_w >> 1) != S9_OK) return S9_ERR_FORMAT;
+            } else {
+                if (dec_block_8x8(d, &d->comps[1], strip_cb(dst, 0u) + (x0 >> 1), dst->pitch_w >> 1) != S9_OK) return S9_ERR_FORMAT;
+                if (dec_block_8x8(d, &d->comps[2], strip_cr(dst, 0u) + (x0 >> 1), dst->pitch_w >> 1) != S9_OK) return S9_ERR_FORMAT;
+            }
         } else if (d->max_h == 1u && d->max_v == 1u) {
             /* 4:4:4 -> horizontally average chroma pairs into 4:2:2 */
             if (dec_block_8x8(d, &d->comps[0], blk_y, 8u) != S9_OK) return S9_ERR_FORMAT;
@@ -1544,7 +1996,7 @@ typedef struct jpeg_stream_enc {
     uint8_t  mcu_cb[8 * 8];
     uint8_t  mcu_cr[8 * 8];
     int32_t  nat_buf[64];
-    int16_t  qzz_buf[64];
+    int16_t  quant_buf[64];
 } jpeg_stream_enc_t;
 
 static void build_huff_enc(jpeg_huff_enc_t *e, const uint8_t bits[16], const uint8_t *vals, uint32_t nvals) {
@@ -1579,29 +2031,6 @@ static void enc_put_raw(jpeg_stream_enc_t *e, const void *data, size_t len) {
     for (size_t i = 0u; i < len; ++i) enc_put_byte(e, p[i]);
 }
 
-static inline void enc_put_bits(jpeg_stream_enc_t *e, uint32_t bits, int nbits) {
-    e->bitbuf = (e->bitbuf << nbits) | (uint64_t)(bits & ((1u << nbits) - 1u));
-    e->bitcnt += nbits;
-    /* 32-bit SWAR fast-path when top 4 bytes contain no 0xFF */
-    while (e->bitcnt >= 32 && e->wused + 4u <= JPEG_ENC_WBUF) {
-        uint32_t w32 = (uint32_t)((e->bitbuf >> (e->bitcnt - 32)) & 0xFFFFFFFFu);
-        if (((~w32 - 0x01010101u) & w32 & 0x80808080u) != 0u) break;
-        e->bitcnt -= 32;
-        uint8_t *p = e->wbuf + e->wused;
-        p[0] = (uint8_t)(w32 >> 24);
-        p[1] = (uint8_t)(w32 >> 16);
-        p[2] = (uint8_t)(w32 >> 8);
-        p[3] = (uint8_t)w32;
-        e->wused += 4u;
-    }
-    while (e->bitcnt >= 8) {
-        e->bitcnt -= 8;
-        uint8_t b = (uint8_t)((e->bitbuf >> e->bitcnt) & 0xFFu);
-        enc_put_byte(e, b);
-        if (b == 0xFFu) enc_put_byte(e, 0x00u);
-    }
-}
-
 static inline int bit_mag_len(uint32_t v) {
     if (v == 0u) return 0;
 #if defined(__GNUC__) || defined(__clang__)
@@ -1623,58 +2052,135 @@ static inline int bit_mag_len(uint32_t v) {
 #define S9_JPEG_NOINLINE
 #endif
 
+#if S9_JPEG_NEON && defined(__aarch64__)
+static inline int32x4_t quantize_four(const int32_t *src, const uint16_t *half, const uint32_t *inv) {
+    int32x4_t v = vld1q_s32(src);
+    uint32x4_t mag = vaddw_u16(vreinterpretq_u32_s32(vabsq_s32(v)), vld1_u16(half));
+    uint32x4_t recip = vld1q_u32(inv);
+    uint64x2_t lo = vmull_u32(vget_low_u32(mag), vget_low_u32(recip));
+    uint64x2_t hi = vmull_high_u32(mag, recip);
+    int32x4_t q = vreinterpretq_s32_u32(vuzp2q_u32(vreinterpretq_u32_u64(lo), vreinterpretq_u32_u64(hi)));
+    return vbslq_s32(vcltzq_s32(v), vnegq_s32(q), q);
+}
+#endif
+
 static S9_JPEG_NOINLINE void enc_block_8x8(jpeg_stream_enc_t *e, const uint8_t *rows, uint32_t stride,
                           int comp_idx, int tbl_idx) {
     int32_t *nat = e->nat_buf;
-    int16_t *qzz = e->qzz_buf;
+    int16_t *quant = e->quant_buf;
     jpeg_fdct_8x8(rows, stride, nat);
     const uint16_t *qhalf = e->qt_half[tbl_idx];
     const uint32_t *qinv  = e->qt_inv32[tbl_idx];
     const jpeg_huff_enc_t *dh = &e->dc_enc[tbl_idx];
     const jpeg_huff_enc_t *ah = &e->ac_enc[tbl_idx];
 
-    int last_nz = 0;
-    for (int k = 0; k < 64; ++k) {
-        int32_t v = nat[k_zigzag[k]];
-        uint32_t mag = (uint32_t)((v < 0) ? -v : v);
-        uint32_t qv = (uint32_t)(((uint64_t)(mag + qhalf[k]) * (uint64_t)qinv[k]) >> 32);
-        int16_t sv = (v < 0) ? (int16_t)(-(int32_t)qv) : (int16_t)qv;
-        qzz[k] = sv;
-        if (sv != 0) last_nz = k;
+    /* Keep coefficients contiguous; only the entropy coder needs zigzag order. */
+#if S9_JPEG_NEON && defined(__aarch64__)
+    uint8x16x4_t flags;
+    for (int k = 0; k < 64; k += 16) {
+        int16x8_t a = vcombine_s16(vmovn_s32(quantize_four(nat+k, qhalf+k, qinv+k)),
+                                   vmovn_s32(quantize_four(nat+k+4, qhalf+k+4, qinv+k+4)));
+        int16x8_t b = vcombine_s16(vmovn_s32(quantize_four(nat+k+8, qhalf+k+8, qinv+k+8)),
+                                   vmovn_s32(quantize_four(nat+k+12, qhalf+k+12, qinv+k+12)));
+        vst1q_s16(quant + k, a);
+        vst1q_s16(quant + k + 8, b);
+        flags.val[k / 16] = vcombine_u8(vmovn_u16(vtstq_s16(a, a)), vmovn_u16(vtstq_s16(b, b)));
     }
+    /* One bit per nonzero coefficient, so long zero runs cost no scalar scans. */
+    const uint8x8_t bits = {1, 2, 4, 8, 16, 32, 64, 128};
+    uint64_t nz = 0;
+    for (int k = 0; k < 64; k += 16) {
+        uint8x16_t z = vqtbl4q_u8(flags, vld1q_u8(k_zigzag + k));
+        nz |= (uint64_t)vaddv_u8(vand_u8(vget_low_u8(z), bits)) << k;
+        nz |= (uint64_t)vaddv_u8(vand_u8(vget_high_u8(z), bits)) << (k + 8);
+    }
+#else
+    uint64_t nz = 0;
+    for (int k = 0; k < 64; ++k) {
+        int i = k_zigzag[k];
+        int32_t v = nat[i];
+        uint32_t mag = (uint32_t)((v < 0) ? -v : v);
+        uint32_t qv = (uint32_t)(((uint64_t)(mag + qhalf[i]) * (uint64_t)qinv[i]) >> 32);
+        int16_t sv = (v < 0) ? (int16_t)(-(int32_t)qv) : (int16_t)qv;
+        quant[i] = sv;
+        if (sv != 0) nz |= UINT64_C(1) << k;
+    }
+#endif
 
-    int32_t diff = (int32_t)qzz[0] - e->dc_pred[comp_idx];
-    e->dc_pred[comp_idx] = qzz[0];
+    /*
+     * Register-cached bit writer: keeps bitcnt in [0..31] across symbols so the
+     * 32-bit zero-0xFF SWAR flush fires on >98% of emitted bytes instead of byte-by-byte!
+     * Max symbol is 16 (Huffman) + 11 (AC value) = 27 bits -> 31 + 27 = 58 < 64 (zero overflow).
+     */
+    uint64_t bitbuf = e->bitbuf;
+    int      bitcnt = e->bitcnt;
+    uint8_t *wbuf   = e->wbuf;
+    size_t   wused  = e->wused;
+
+    #define ENC_PUT_FAST(BITS, NBITS) do { \
+        int nb_ = (NBITS); \
+        bitbuf = (bitbuf << nb_) | (uint64_t)(uint32_t)(BITS); \
+        bitcnt += nb_; \
+        if (bitcnt >= 32) { \
+            bitcnt -= 32; \
+            uint32_t w32_ = (uint32_t)(bitbuf >> bitcnt); \
+            if (wused + 4u <= JPEG_ENC_WBUF && \
+                (((~w32_ - 0x01010101u) & w32_ & 0x80808080u) == 0u)) { \
+                uint32_t be_ = s9_bswap32(w32_); \
+                memcpy(wbuf + wused, &be_, 4u); \
+                wused += 4u; \
+            } else { \
+                e->wused = wused; \
+                for (int sh_ = 24; sh_ >= 0; sh_ -= 8) { \
+                    uint8_t b_ = (uint8_t)((w32_ >> sh_) & 0xFFu); \
+                    enc_put_byte(e, b_); \
+                    if (b_ == 0xFFu) enc_put_byte(e, 0x00u); \
+                } \
+                wused = e->wused; \
+            } \
+        } \
+    } while (0)
+
+    int32_t diff = (int32_t)quant[0] - e->dc_pred[comp_idx];
+    e->dc_pred[comp_idx] = quant[0];
     if (diff == 0) {
-        enc_put_bits(e, dh->code[0], dh->size[0]);
+        ENC_PUT_FAST(dh->code[0], dh->size[0]);
     } else {
         uint32_t mag = (uint32_t)((diff < 0) ? -diff : diff);
         int ssss = bit_mag_len(mag);
         uint32_t vbits = ((diff < 0) ? (uint32_t)(diff - 1) : (uint32_t)diff) & ((1u << ssss) - 1u);
-        enc_put_bits(e, ((uint32_t)dh->code[ssss] << ssss) | vbits, (int)dh->size[ssss] + ssss);
+        ENC_PUT_FAST(((uint32_t)dh->code[ssss] << ssss) | vbits, (int)dh->size[ssss] + ssss);
     }
 
-    int run = 0;
-    for (int k = 1; k <= last_nz; ++k) {
-        int32_t ac = qzz[k];
-        if (ac == 0) {
-            run++;
-        } else {
-            while (run >= 16) {
-                enc_put_bits(e, ah->code[0xF0], ah->size[0xF0]);
-                run -= 16;
-            }
-            uint32_t amag = (uint32_t)((ac < 0) ? -ac : ac);
-            int asz = bit_mag_len(amag);
-            uint8_t rs = (uint8_t)((run << 4) | asz);
-            uint32_t abits = ((ac < 0) ? (uint32_t)(ac - 1) : (uint32_t)ac) & ((1u << asz) - 1u);
-            enc_put_bits(e, ((uint32_t)ah->code[rs] << asz) | abits, (int)ah->size[rs] + asz);
-            run = 0;
+    int last_nz = 0;
+    for (nz &= ~UINT64_C(1); nz; nz &= nz - 1) {
+#if defined(__GNUC__) || defined(__clang__)
+        int k = __builtin_ctzll(nz);
+#else
+        int k = last_nz + 1;
+        while (!(nz & (UINT64_C(1) << k))) ++k;
+#endif
+        int run = k - last_nz - 1;
+        last_nz = k;
+        int32_t ac = quant[k_zigzag[k]];
+        while (run >= 16) {
+            ENC_PUT_FAST(ah->code[0xF0], ah->size[0xF0]);
+            run -= 16;
         }
+        uint32_t amag = (uint32_t)((ac < 0) ? -ac : ac);
+        int asz = bit_mag_len(amag);
+        uint8_t rs = (uint8_t)((run << 4) | asz);
+        uint32_t abits = ((ac < 0) ? (uint32_t)(ac - 1) : (uint32_t)ac) & ((1u << asz) - 1u);
+        ENC_PUT_FAST(((uint32_t)ah->code[rs] << asz) | abits, (int)ah->size[rs] + asz);
     }
     if (last_nz < 63) {
-        enc_put_bits(e, ah->code[0x00], ah->size[0x00]);
+        ENC_PUT_FAST(ah->code[0x00], ah->size[0x00]);
     }
+    #undef ENC_PUT_FAST
+
+    e->bitbuf = bitbuf;
+    e->bitcnt = bitcnt;
+    e->wused  = wused;
 }
 
 static void jpeg_enc_init_tables(jpeg_stream_enc_t *e, uint8_t quality) {
@@ -1688,10 +2194,11 @@ static void jpeg_enc_init_tables(jpeg_stream_enc_t *e, uint8_t quality) {
         if (cq < 1u) cq = 1u; else if (cq > 255u) cq = 255u;
         e->qt_zz[0][k] = (uint16_t)lq;
         e->qt_zz[1][k] = (uint16_t)cq;
-        e->qt_half[0][k] = (uint16_t)(lq >> 1);
-        e->qt_half[1][k] = (uint16_t)(cq >> 1);
-        e->qt_inv32[0][k] = (lq == 1u) ? 0xFFFFFFFFu : (uint32_t)(((1ull << 32) + (uint64_t)lq - 1ull) / (uint64_t)lq);
-        e->qt_inv32[1][k] = (cq == 1u) ? 0xFFFFFFFFu : (uint32_t)(((1ull << 32) + (uint64_t)cq - 1ull) / (uint64_t)cq);
+        int i = k_zigzag[k];
+        e->qt_half[0][i] = (uint16_t)(lq >> 1);
+        e->qt_half[1][i] = (uint16_t)(cq >> 1);
+        e->qt_inv32[0][i] = (lq == 1u) ? 0xFFFFFFFFu : (uint32_t)(((1ull << 32) + (uint64_t)lq - 1ull) / (uint64_t)lq);
+        e->qt_inv32[1][i] = (cq == 1u) ? 0xFFFFFFFFu : (uint32_t)(((1ull << 32) + (uint64_t)cq - 1ull) / (uint64_t)cq);
     }
 
     build_huff_enc(&e->dc_enc[0], k_bits_dc_lum, k_val_dc_lum, sizeof(k_val_dc_lum));
@@ -1739,9 +2246,18 @@ static void jpeg_enc_write_frame_headers(jpeg_stream_enc_t *e, uint32_t width, u
 }
 
 static void jpeg_enc_finish(jpeg_stream_enc_t *e) {
+    while (e->bitcnt >= 8) {
+        e->bitcnt -= 8;
+        uint8_t b = (uint8_t)((e->bitbuf >> e->bitcnt) & 0xFFu);
+        enc_put_byte(e, b);
+        if (b == 0xFFu) enc_put_byte(e, 0x00u);
+    }
     if (e->bitcnt > 0) {
         int pad = 8 - e->bitcnt;
-        enc_put_bits(e, (1u << pad) - 1u, pad);
+        uint8_t b = (uint8_t)(((e->bitbuf << pad) | ((1u << pad) - 1u)) & 0xFFu);
+        e->bitcnt = 0;
+        enc_put_byte(e, b);
+        if (b == 0xFFu) enc_put_byte(e, 0x00u);
     }
     enc_put_byte(e, 0xFFu);
     enc_put_byte(e, 0xD9u);
@@ -1850,7 +2366,10 @@ typedef struct coarse_mertens_field {
     uint32_t w;
     uint32_t h;
     uint8_t  weights[3][COARSE_MAX_W * COARSE_MAX_H]; /* Normalized [0..255], sum ~= 255 */
+    uint8_t  exp_luma[2][64]; /* Empirical response LUT: (Y0 >> 2) -> expected Y_{k+1} */
+    bool     exp_luma_valid;
     bool     valid;
+    bool     motion; /* Plane 0 holds motion; its exposure weight is 255 - w1 - w2. */
 } coarse_mertens_field_t;
 
 static void pyr_downsample_u8(const uint8_t *src, uint32_t sw, uint32_t sh,
@@ -1969,7 +2488,7 @@ static int decode_small_jpeg_rgb(s9_io_t *io, int64_t off, int64_t len,
     }
     yuv422_strip8_t st = { sbuf, pw };
     for (uint32_t mr = 0u; mr < dec->mcu_rows; ++mr) {
-        rc = jpeg_dec_read_strip8(dec, &st);
+        rc = jpeg_dec_read_strip8(dec, &st, NULL);
         if (rc != S9_OK) break;
         for (uint32_t r = 0u; r < 8u && mr * 8u + r < h; ++r) {
             const uint8_t *yp  = strip_y(&st, r);
@@ -2109,11 +2628,24 @@ static void estimate_thumb_shift(const uint8_t *ref_rgb, const uint8_t *mov_rgb,
         if (sc_q8 < 64u) sc_q8 = 64u;
         if (sc_q8 > 1024u) sc_q8 = 1024u;
 
+        /* 1-step gradient hill-climb in case MTB jumped 1 px on dark/moving scenes */
         int64_t c0  = (int64_t)thumb_norm_grad_sad(ref_rgb, mov_rgb, w, h, max_s, best_dx, best_dy, sc_q8);
         int64_t cxm = (int64_t)thumb_norm_grad_sad(ref_rgb, mov_rgb, w, h, max_s, best_dx - 1, best_dy, sc_q8);
         int64_t cxp = (int64_t)thumb_norm_grad_sad(ref_rgb, mov_rgb, w, h, max_s, best_dx + 1, best_dy, sc_q8);
         int64_t cym = (int64_t)thumb_norm_grad_sad(ref_rgb, mov_rgb, w, h, max_s, best_dx, best_dy - 1, sc_q8);
         int64_t cyp = (int64_t)thumb_norm_grad_sad(ref_rgb, mov_rgb, w, h, max_s, best_dx, best_dy + 1, sc_q8);
+        bool moved = false;
+        if (cxm < c0 && cxm <= cxp && best_dx - 1 > -max_s) { best_dx -= 1; moved = true; }
+        else if (cxp < c0 && cxp < cxm && best_dx + 1 < max_s) { best_dx += 1; moved = true; }
+        if (cym < c0 && cym <= cyp && best_dy - 1 > -max_s) { best_dy -= 1; moved = true; }
+        else if (cyp < c0 && cyp < cym && best_dy + 1 < max_s) { best_dy += 1; moved = true; }
+        if (moved) {
+            c0  = (int64_t)thumb_norm_grad_sad(ref_rgb, mov_rgb, w, h, max_s, best_dx, best_dy, sc_q8);
+            cxm = (int64_t)thumb_norm_grad_sad(ref_rgb, mov_rgb, w, h, max_s, best_dx - 1, best_dy, sc_q8);
+            cxp = (int64_t)thumb_norm_grad_sad(ref_rgb, mov_rgb, w, h, max_s, best_dx + 1, best_dy, sc_q8);
+            cym = (int64_t)thumb_norm_grad_sad(ref_rgb, mov_rgb, w, h, max_s, best_dx, best_dy - 1, sc_q8);
+            cyp = (int64_t)thumb_norm_grad_sad(ref_rgb, mov_rgb, w, h, max_s, best_dx, best_dy + 1, sc_q8);
+        }
 
         int64_t den_x = cxm - 2 * c0 + cxp;
         if (den_x > 0 && cxm >= c0 && cxp >= c0) {
@@ -2138,13 +2670,14 @@ static void estimate_thumb_shift(const uint8_t *ref_rgb, const uint8_t *mov_rgb,
  * (roi_x multiple of 16, roi_y multiple of 8), skipping IDCT on all other blocks & chroma!
  */
 static S9_JPEG_NOINLINE int extract_fullres_luma_roi(s9_io_t *io,
+                                                     int64_t start_off, int64_t max_len,
                                                      uint32_t roi_x, uint32_t roi_y,
                                                      uint32_t roi_w, uint32_t roi_h,
                                                      const s9_alloc_t *alloc,
                                                      uint8_t *out_luma) {
     jpeg_stream_dec_t *d = (jpeg_stream_dec_t *)s9_malloc(alloc, sizeof(*d));
     if (!d) return S9_ERR_OOM;
-    int rc = jpeg_dec_open_at(d, io, 0, 0);
+    int rc = jpeg_dec_open_at(d, io, start_off, max_len);
     if (rc != S9_OK) {
         s9_free(alloc, d);
         return rc;
@@ -2196,14 +2729,49 @@ static S9_JPEG_NOINLINE int extract_fullres_luma_roi(s9_io_t *io,
     return rc;
 }
 
-static void select_best_roi_from_thumb(const uint8_t *th_rgb0,
-                                       uint32_t tw, uint32_t th,
-                                       uint32_t full_w, uint32_t full_h,
-                                       uint32_t roi_w, uint32_t roi_h,
-                                       uint32_t *out_rx, uint32_t *out_ry) {
+static S9_JPEG_NOINLINE void select_best_roi_from_thumb(uint8_t *const th_rgb[3],
+                                                        uint32_t tw, uint32_t th,
+                                                        const s9_align_offset_t th_init[3],
+                                                        uint32_t full_w, uint32_t full_h,
+                                                        uint32_t roi_w, uint32_t roi_h,
+                                                        uint32_t *out_rx, uint32_t *out_ry) {
     *out_rx = ((full_w - roi_w) >> 1) & ~15u;
     *out_ry = ((full_h - roi_h) >> 1) & ~7u;
+    const uint8_t *th_rgb0 = th_rgb ? th_rgb[0] : NULL;
     if (!th_rgb0 || tw < 48u || th < 36u) return;
+
+    /* Build coarse 16-bin empirical response LUTs so ROI selection avoids moving subjects! */
+    uint8_t exp_g[2][16];
+    bool have_motion_check = (th_rgb[1] != NULL && th_rgb[2] != NULL);
+    memset(exp_g, 0, sizeof(exp_g));
+    if (have_motion_check) {
+        uint16_t hist[16 * 16]; /* 512 B stack: keeps frame well under 1024 B limit */
+        for (int k = 1; k < 3; ++k) {
+            memset(hist, 0, sizeof(hist));
+            int32_t dx = th_init ? th_init[k].dx : 0;
+            int32_t dy = th_init ? th_init[k].dy : 0;
+            for (uint32_t y = 0u; y < th; y += 2u) {
+                int32_t sy = (int32_t)y + dy;
+                if (sy < 0 || sy >= (int32_t)th) continue;
+                for (uint32_t x = 0u; x < tw; x += 2u) {
+                    int32_t sx = (int32_t)x + dx;
+                    if (sx < 0 || sx >= (int32_t)tw) continue;
+                    unsigned r = th_rgb0[(y * tw + x) * 3u + 1u];
+                    unsigned m = th_rgb[k][((uint32_t)sy * tw + (uint32_t)sx) * 3u + 1u];
+                    hist[(r >> 4) * 16u + (m >> 4)]++;
+                }
+            }
+            for (unsigned b = 0u; b < 16u; ++b) {
+                const uint16_t *bins = hist + b * 16u;
+                int sum = 0;
+                for (unsigned j = 0u; j < 16u; ++j) sum += bins[j];
+                if (sum < 4) { exp_g[k - 1][b] = 0u; continue; }
+                unsigned j = 0u;
+                while (j < 15u && sum > 2 * bins[j]) sum -= 2 * bins[j++];
+                exp_g[k - 1][b] = (uint8_t)(16u * j + 8u);
+            }
+        }
+    }
 
     uint32_t win_tw = (roi_w * tw + (full_w >> 1)) / full_w;
     uint32_t win_th = (roi_h * th + (full_h >> 1)) / full_h;
@@ -2213,38 +2781,78 @@ static void select_best_roi_from_thumb(const uint8_t *th_rgb0,
     uint32_t y_min = th / 8u, y_max = th - th / 8u;
     if (x_min + win_tw >= x_max || y_min + win_th >= y_max) return;
 
-    uint64_t best_score = 0u;
-    uint32_t best_tx = (tw - win_tw) >> 1;
-    uint32_t best_ty = (th - win_th) >> 1;
+    uint64_t best_static_score = 0u, best_any_score = 0u;
+    uint32_t best_st_tx = (tw - win_tw) >> 1, best_st_ty = (th - win_th) >> 1;
+    uint32_t best_any_tx = best_st_tx, best_any_ty = best_st_ty;
     uint32_t step_x = (win_tw >> 1) ? (win_tw >> 1) : 4u;
     uint32_t step_y = (win_th >> 1) ? (win_th >> 1) : 3u;
 
+    int32_t dx1 = th_init ? th_init[1].dx : 0, dy1 = th_init ? th_init[1].dy : 0;
+    int32_t dx2 = th_init ? th_init[2].dx : 0, dy2 = th_init ? th_init[2].dy : 0;
+
     for (uint32_t ty = y_min; ty + win_th <= y_max; ty += step_y) {
         for (uint32_t tx = x_min; tx + win_tw <= x_max; tx += step_x) {
-            uint64_t sgx = 0u, sgy = 0u, valid = 0u;
+            uint64_t sgx = 0u, sgy = 0u, valid = 0u, mhits = 0u;
             for (uint32_t y = ty + 1u; y + 1u < ty + win_th; ++y) {
                 const uint8_t *r0 = th_rgb0 + (size_t)y * tw * 3u;
                 const uint8_t *ru = r0 - (size_t)tw * 3u;
                 const uint8_t *rd = r0 + (size_t)tw * 3u;
                 for (uint32_t x = tx + 1u; x + 1u < tx + win_tw; ++x) {
-                    uint32_t g  = r0[x * 3u + 1u];
+                    uint32_t g = r0[x * 3u + 1u];
                     if (g < 20u || g > 235u) continue;
                     int32_t gx = (int32_t)r0[(x + 1u) * 3u + 1u] - (int32_t)r0[(x - 1u) * 3u + 1u];
                     int32_t gy = (int32_t)rd[x * 3u + 1u]        - (int32_t)ru[x * 3u + 1u];
                     sgx += (uint64_t)(gx < 0 ? -gx : gx);
                     sgy += (uint64_t)(gy < 0 ? -gy : gy);
                     valid += 1u;
+
+                    if (have_motion_check) {
+                        bool moved = false;
+                        uint8_t e1 = exp_g[0][g >> 4];
+                        if (e1 != 0u) {
+                            int32_t sx = (int32_t)x + dx1, sy = (int32_t)y + dy1;
+                            if (sx >= 0 && sx < (int32_t)tw && sy >= 0 && sy < (int32_t)th) {
+                                int32_t d = (int32_t)th_rgb[1][((uint32_t)sy * tw + (uint32_t)sx) * 3u + 1u] - (int32_t)e1;
+                                if (d < -28 || d > 28) moved = true;
+                            }
+                        }
+                        if (!moved) {
+                            uint8_t e2 = exp_g[1][g >> 4];
+                            if (e2 != 0u) {
+                                int32_t sx = (int32_t)x + dx2, sy = (int32_t)y + dy2;
+                                if (sx >= 0 && sx < (int32_t)tw && sy >= 0 && sy < (int32_t)th) {
+                                    int32_t d = (int32_t)th_rgb[2][((uint32_t)sy * tw + (uint32_t)sx) * 3u + 1u] - (int32_t)e2;
+                                    if (d < -28 || d > 28) moved = true;
+                                }
+                            }
+                        }
+                        if (moved) mhits += 1u;
+                    }
                 }
             }
-            /* Require true 2D corner/texture energy (min of horizontal & vertical gradients) */
-            uint64_t score = (valid >= (win_tw * win_th) / 4u) ? ((sgx < sgy) ? sgx : sgy) : 0u;
-            if (score > best_score) {
-                best_score = score;
-                best_tx = tx;
-                best_ty = ty;
+            if (valid < (win_tw * win_th) / 4u) continue;
+            uint64_t raw_score = (sgx < sgy) ? sgx : sgy;
+            uint64_t mpct = have_motion_check ? ((mhits * 100u) / valid) : 0u;
+            if (mpct <= 8u) {
+                uint64_t st_score = raw_score * (100u - mpct * 8u);
+                if (st_score > best_static_score) {
+                    best_static_score = st_score;
+                    best_st_tx = tx;
+                    best_st_ty = ty;
+                }
+            }
+            uint64_t any_score = raw_score * (100u - ((mpct < 95u) ? mpct : 95u));
+            if (any_score > best_any_score) {
+                best_any_score = any_score;
+                best_any_tx = tx;
+                best_any_ty = ty;
             }
         }
     }
+
+    uint64_t best_score = (best_static_score > 0u) ? best_static_score : best_any_score;
+    uint32_t best_tx = (best_static_score > 0u) ? best_st_tx : best_any_tx;
+    uint32_t best_ty = (best_static_score > 0u) ? best_st_ty : best_any_ty;
 
     if (best_score > 0u) {
         uint32_t rx = (uint32_t)(((uint64_t)best_tx * full_w) / tw) & ~15u;
@@ -2290,17 +2898,46 @@ static uint64_t luma_patch_grad_sad(const uint8_t *ref_y, const uint8_t *mov_y,
 }
 
 static void refine_jpeg_shifts_fullres(s9_io_t in_jpg[3],
-                                       const uint8_t *th_rgb0,
+                                       const s9_jpeg_exif_t ex[3],
+                                       uint8_t *const th_rgb[3],
                                        uint32_t tw, uint32_t th,
                                        uint32_t full_w, uint32_t full_h,
+                                       bool use_mpf2,
                                        const s9_alloc_t *alloc,
                                        s9_align_offset_t io_shifts[3]) {
-    const uint32_t roi_w = 512u;
-    const uint32_t roi_h = 144u;
-    if (full_w < roi_w + 64u || full_h < roi_h + 64u) return;
+    uint32_t src_w = full_w, src_h = full_h;
+    int64_t offs[3] = {0, 0, 0};
+    int64_t lens[3] = {0, 0, 0};
+    if (use_mpf2) {
+        if (!ex || !ex[0].has_mpf || !ex[1].has_mpf || !ex[2].has_mpf ||
+            ex[0].mp2_src_size == 0u || ex[1].mp2_src_size == 0u || ex[2].mp2_src_size == 0u) {
+            return;
+        }
+        jpeg_stream_dec_t *probe = (jpeg_stream_dec_t *)s9_malloc(alloc, sizeof(*probe));
+        if (!probe) return;
+        int prc = jpeg_dec_open_at(probe, &in_jpg[0], (int64_t)ex[0].mp2_src_off, (int64_t)ex[0].mp2_src_size);
+        src_w = probe->width;
+        src_h = probe->height;
+        s9_free(alloc, probe);
+        if (prc != S9_OK || src_w < 320u || src_h < 200u) return;
+        for (int k = 0; k < 3; ++k) {
+            offs[k] = (int64_t)ex[k].mp2_src_off;
+            lens[k] = (int64_t)ex[k].mp2_src_size;
+        }
+    }
+
+    const uint32_t roi_w = use_mpf2 ? 256u : 512u;
+    const uint32_t roi_h = use_mpf2 ? 96u  : 144u;
+    if (src_w < roi_w + 48u || src_h < roi_h + 48u) return;
+
+    s9_align_offset_t th_init[3] = {{0, 0, 1.0f}, {0, 0, 1.0f}, {0, 0, 1.0f}};
+    for (int k = 1; k < 3; ++k) {
+        th_init[k].dx = (int32_t)(((int64_t)io_shifts[k].dx * (int64_t)tw) / (int64_t)full_w);
+        th_init[k].dy = (int32_t)(((int64_t)io_shifts[k].dy * (int64_t)th) / (int64_t)full_h);
+    }
 
     uint32_t roi_x = 0u, roi_y = 0u;
-    select_best_roi_from_thumb(th_rgb0, tw, th, full_w, full_h, roi_w, roi_h, &roi_x, &roi_y);
+    select_best_roi_from_thumb(th_rgb, tw, th, th_init, src_w, src_h, roi_w, roi_h, &roi_x, &roi_y);
     size_t patch_sz = (size_t)roi_w * (size_t)roi_h;
 
     uint8_t *patches = (uint8_t *)s9_malloc(alloc, 3u * patch_sz);
@@ -2308,7 +2945,7 @@ static void refine_jpeg_shifts_fullres(s9_io_t in_jpg[3],
 
     bool ok = true;
     for (int k = 0; k < 3; ++k) {
-        if (extract_fullres_luma_roi(&in_jpg[k], roi_x, roi_y, roi_w, roi_h,
+        if (extract_fullres_luma_roi(&in_jpg[k], offs[k], lens[k], roi_x, roi_y, roi_w, roi_h,
                                      alloc, patches + (size_t)k * patch_sz) != S9_OK) {
             ok = false;
             break;
@@ -2323,20 +2960,30 @@ static void refine_jpeg_shifts_fullres(s9_io_t in_jpg[3],
         }
 
         const uint8_t *ref_p = patches;
-        const int max_rad = 24;
-        const int margin  = 44; /* supports seed up to +-20 + search +-24 */
+        const int max_rad = use_mpf2 ? 12 : 24;
+        const int seed_lim = use_mpf2 ? 8 : 20;
+        const int margin  = use_mpf2 ? 22 : 44;
         for (int k = 1; k < 3; ++k) {
             const uint8_t *mov_p = patches + (size_t)k * patch_sz;
-            int seed_dx = io_shifts[k].dx;
-            int seed_dy = io_shifts[k].dy;
-            if (seed_dx < -20) seed_dx = -20; else if (seed_dx > 20) seed_dx = 20;
-            if (seed_dy < -20) seed_dy = -20; else if (seed_dy > 20) seed_dy = 20;
+            int seed_dx = use_mpf2
+                              ? (int)(((int64_t)io_shifts[k].dx * (int64_t)src_w) / (int64_t)full_w)
+                              : io_shifts[k].dx;
+            int seed_dy = use_mpf2
+                              ? (int)(((int64_t)io_shifts[k].dy * (int64_t)src_h) / (int64_t)full_h)
+                              : io_shifts[k].dy;
+            if (seed_dx < -seed_lim) seed_dx = -seed_lim; else if (seed_dx > seed_lim) seed_dx = seed_lim;
+            if (seed_dy < -seed_lim) seed_dy = -seed_lim; else if (seed_dy > seed_lim) seed_dy = seed_lim;
 
             int best_dx = seed_dx, best_dy = seed_dy;
             uint64_t best_cost = UINT64_MAX;
-            static const int steps[3] = {4, 2, 1};
-            static const int rads[3]  = {20, 4, 2};
+            static const int steps_full[3] = {4, 2, 1};
+            static const int rads_full[3]  = {20, 4, 2};
+            static const int steps_mpf[3]  = {2, 1, 1};
+            static const int rads_mpf[3]   = {10, 2, 0};
+            const int *steps = use_mpf2 ? steps_mpf : steps_full;
+            const int *rads  = use_mpf2 ? rads_mpf  : rads_full;
             for (int p = 0; p < 3; ++p) {
+                if (rads[p] == 0) continue;
                 int cdx = best_dx, cdy = best_dy;
                 int stp = steps[p], rad = rads[p];
                 for (int dy = cdy - rad; dy <= cdy + rad; dy += stp) {
@@ -2355,8 +3002,41 @@ static void refine_jpeg_shifts_fullres(s9_io_t in_jpg[3],
                 }
             }
             if (best_cost < UINT64_MAX) {
-                io_shifts[k].dx = best_dx;
-                io_shifts[k].dy = best_dy;
+                if (use_mpf2) {
+                    /* Sub-pixel Q8 parabolic fit in 1440x1080 MPF2 space -> ~1 px accuracy at 24MP! */
+                    int32_t fx_q8 = 0, fy_q8 = 0;
+                    if (best_dx - 1 > -margin && best_dx + 1 < margin &&
+                        best_dy - 1 > -margin && best_dy + 1 < margin) {
+                        int64_t c0  = (int64_t)best_cost;
+                        int64_t cxm = (int64_t)luma_patch_grad_sad(ref_p, mov_p, roi_w, roi_h, margin, best_dx - 1, best_dy, phi);
+                        int64_t cxp = (int64_t)luma_patch_grad_sad(ref_p, mov_p, roi_w, roi_h, margin, best_dx + 1, best_dy, phi);
+                        int64_t cym = (int64_t)luma_patch_grad_sad(ref_p, mov_p, roi_w, roi_h, margin, best_dx, best_dy - 1, phi);
+                        int64_t cyp = (int64_t)luma_patch_grad_sad(ref_p, mov_p, roi_w, roi_h, margin, best_dx, best_dy + 1, phi);
+                        int64_t den_x = cxm - 2 * c0 + cxp;
+                        if (den_x > 0 && cxm >= c0 && cxp >= c0) {
+                            int64_t q = ((cxm - cxp) * 128) / den_x;
+                            if (q < -140) q = -140; else if (q > 140) q = 140;
+                            fx_q8 = (int32_t)q;
+                        }
+                        int64_t den_y = cym - 2 * c0 + cyp;
+                        if (den_y > 0 && cym >= c0 && cyp >= c0) {
+                            int64_t q = ((cym - cyp) * 128) / den_y;
+                            if (q < -140) q = -140; else if (q > 140) q = 140;
+                            fy_q8 = (int32_t)q;
+                        }
+                    }
+                    int64_t dx_q8 = (int64_t)best_dx * 256 + fx_q8;
+                    int64_t dy_q8 = (int64_t)best_dy * 256 + fy_q8;
+                    int64_t den_w = (int64_t)src_w * 256;
+                    int64_t den_h = (int64_t)src_h * 256;
+                    int64_t nx = dx_q8 * (int64_t)full_w;
+                    int64_t ny = dy_q8 * (int64_t)full_h;
+                    io_shifts[k].dx = (int32_t)((nx >= 0) ? ((nx + (den_w >> 1)) / den_w) : -(((-nx) + (den_w >> 1)) / den_w));
+                    io_shifts[k].dy = (int32_t)((ny >= 0) ? ((ny + (den_h >> 1)) / den_h) : -(((-ny) + (den_h >> 1)) / den_h));
+                } else {
+                    io_shifts[k].dx = best_dx;
+                    io_shifts[k].dy = best_dy;
+                }
             }
         }
     }
@@ -2403,20 +3083,138 @@ static void export_coarse_field(
     out_coarse->valid = true;
 }
 
-/*
- * Run true 5-level Mertens Laplacian Pyramid Exposure Fusion on small RGB images
- * (e.g. 160x120 IFD1 thumbnails), producing:
- *   1) Fused 8-bit RGB thumbnail (`out_rgb`)
- *   2) Pyramid-smoothed global weight map (`out_coarse`, <= 80x60) for guiding
- *      full-resolution streaming fusion without halos or strip boundaries!
- */
+#if defined(__clang__)
+__attribute__((minsize))
+#endif
+static S9_JPEG_NOINLINE void detect_motion(uint8_t *const rgb[3], uint32_t w, uint32_t h,
+                                           const s9_align_offset_t shifts[3], int threshold,
+                                           coarse_mertens_field_t *cf, uint16_t *hist,
+                                           uint8_t *mask) {
+    /* Estimate the actual LUT response from aligned thumbnail pairs, not a fixed gamma. */
+    uint32_t n = cf->w * cf->h;
+    memset(mask, 0, n);
+    for (int k = 1; k < 3; ++k) {
+        uint8_t expected[16];
+        memset(hist, 0, 16 * 32 * sizeof(*hist));
+        for (int pass = 0; pass < 2; ++pass) {
+            unsigned step = pass ? 1u : 2u;
+            for (uint32_t y = 0; y < h; y += step) {
+                uint32_t sy = y + shifts[k].dy;
+                if (sy >= h) continue;
+                for (uint32_t x = 0; x < w; x += step) {
+                    uint32_t sx = x + shifts[k].dx;
+                    if (sx >= w) continue;
+                    unsigned r = rgb[0][3 * (y * w + x) + 1];
+                    unsigned m = rgb[k][3 * (sy * w + sx) + 1];
+                    if (!pass) {
+                        hist[(r >> 4) * 32 + (m >> 3)]++;
+                    } else {
+                        int d = (int)m - expected[r >> 4];
+                        if (d < 0) d = -d;
+                        if (d <= threshold || expected[r >> 4] == 0) continue;
+                        uint32_t i = (y * cf->h / h) * cf->w + x * cf->w / w;
+                        mask[i] = clamp_u8(mask[i] + (d - threshold) * 2);
+                    }
+                }
+            }
+            if (pass) break;
+            for (unsigned b = 0; b < 16; ++b) {
+                const uint16_t *bins = hist + b * 32;
+                int sum = 0;
+                for (unsigned j = 0; j < 32; ++j) sum += bins[j];
+                if (sum < 4) {
+                    expected[b] = 0;
+                    continue;
+                }
+                unsigned j = 0;
+                while (j < 31 && sum > 2 * bins[j]) sum -= 2 * bins[j++];
+                expected[b] = (uint8_t)(8 * j + 4);
+            }
+            /* Export smooth 64-entry empirical LUT (Y0>>2 -> expected Yk) for full-res deghosting */
+            for (unsigned i = 0; i < 64u; ++i) {
+                unsigned b = i >> 2;
+                uint8_t e0 = expected[b];
+                if (e0 == 0u) {
+                    cf->exp_luma[k - 1][i] = 0u;
+                } else {
+                    unsigned sub = i & 3u;
+                    if (sub < 2u && b > 0u && expected[b - 1u] != 0u) {
+                        uint32_t w0 = sub + 2u, w1 = 2u - sub;
+                        cf->exp_luma[k - 1][i] = (uint8_t)((e0 * w0 + expected[b - 1u] * w1 + 2u) >> 2);
+                    } else if (sub > 2u && b < 15u && expected[b + 1u] != 0u) {
+                        uint32_t w0 = 6u - sub, w1 = sub - 2u;
+                        cf->exp_luma[k - 1][i] = (uint8_t)((e0 * w0 + expected[b + 1u] * w1 + 2u) >> 2);
+                    } else {
+                        cf->exp_luma[k - 1][i] = e0;
+                    }
+                }
+            }
+        }
+    }
+    cf->exp_luma_valid = true;
+    for (uint32_t i = 0; i < n; ++i) {
+        unsigned a = mask[i];
+        a += mask[i >= cf->w ? i - cf->w : i];
+        a += mask[i + cf->w < n ? i + cf->w : i];
+        a += mask[i % cf->w ? i - 1 : i];
+        a += mask[i % cf->w + 1 < cf->w ? i + 1 : i];
+        cf->weights[0][i] = clamp_u8(((int)a - 300) / 2);
+    }
+    /* Expand coherent motion over the blurred boundary, not isolated noisy pixels. */
+    for (uint32_t y = 0; y < cf->h; ++y) {
+        for (uint32_t x = 0; x < cf->w; ++x) {
+            uint32_t i = y * cf->w + x;
+            uint8_t a = cf->weights[0][i];
+            if (x && cf->weights[0][i - 1] > a) a = cf->weights[0][i - 1];
+            if (x + 1 < cf->w && cf->weights[0][i + 1] > a) a = cf->weights[0][i + 1];
+            mask[i] = a;
+        }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        uint8_t a = mask[i];
+        if (i >= cf->w && mask[i - cf->w] > a) a = mask[i - cf->w];
+        if (i + cf->w < n && mask[i + cf->w] > a) a = mask[i + cf->w];
+        cf->weights[0][i] = a;
+    }
+    /* Bridge low-contrast gaps inside a moving subject, stopping at reference edges. */
+    uint8_t *guide = (uint8_t *)hist;
+    for (uint32_t y = 0; y < cf->h; ++y) {
+        for (uint32_t x = 0; x < cf->w; ++x) {
+            uint32_t sx = x * w / cf->w, sy = y * h / cf->h;
+            guide[y * cf->w + x] = rgb[0][3 * (sy * w + sx) + 1];
+        }
+    }
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        const uint8_t *src = pass & 1 ? mask : cf->weights[0];
+        uint8_t *dst = pass & 1 ? cf->weights[0] : mask;
+        uint32_t step = (pass & 1) ? cf->w : 1;
+        uint32_t limit = (pass & 1) ? cf->h : cf->w;
+        for (uint32_t i = 0; i < n; ++i) {
+            uint8_t a = src[i];
+            if (a < 255) {
+                uint32_t pos = (pass & 1) ? i / cf->w : i % cf->w;
+                if (pos && src[i - step] > a && (unsigned)(guide[i] - guide[i - step] + 10) <= 20)
+                    a = src[i - step];
+                if (pos + 1 < limit && src[i + step] > a && (unsigned)(guide[i] - guide[i + step] + 10) <= 20)
+                    a = src[i + step];
+            }
+            dst[i] = a;
+        }
+    }
+    cf->motion = true;
+}
+
+/* Reuse the five-level thumbnail pyramid workspace for motion detection after collapse. */
+#if defined(__clang__)
+__attribute__((minsize))
+#endif
 static int mertens_fuse_small_rgb(uint8_t *const in_rgb[3],
                                   uint32_t w, uint32_t h,
                                   const s9_align_offset_t shifts_th[3],
                                   const uint16_t exp_lut[256],
                                   const s9_alloc_t *alloc,
                                   uint8_t *out_rgb,
-                                  coarse_mertens_field_t *out_coarse) {
+                                  coarse_mertens_field_t *out_coarse, float deghost) {
     uint32_t lw[MERTENS_PYR_LEVELS], lh[MERTENS_PYR_LEVELS], loff[MERTENS_PYR_LEVELS];
     uint32_t total_px = 0u;
     lw[0] = w; lh[0] = h;
@@ -2543,6 +3341,21 @@ static int mertens_fuse_small_rgb(uint8_t *const in_rgb[3],
         }
     }
 
+    if (deghost > 0.01f && out_coarse && out_coarse->valid && w * h >= 512u) {
+        detect_motion(in_rgb, w, h, shifts_th, deghost >= 1.5f ? 18 : 28,
+                      out_coarse, (uint16_t *)i_pyr, w_pyr[0]);
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                uint32_t i = (y * out_coarse->h / h) * out_coarse->w + x * out_coarse->w / w;
+                unsigned a = out_coarse->weights[0][i];
+                if (!a) continue;
+                for (unsigned c = 0; c < 3; ++c) {
+                    uint32_t j = (y * w + x) * 3 + c;
+                    out_rgb[j] = (uint8_t)((a * in_rgb[0][j] + (255 - a) * out_rgb[j] + 127) / 255);
+                }
+            }
+        }
+    }
     for (int k = 0; k < 3; ++k) s9_free(alloc, w_pyr[k]);
     s9_free(alloc, i_pyr);
     s9_free(alloc, out_pyr);
@@ -2632,13 +3445,13 @@ static size_t encode_rgb_to_mem_jpeg(const uint8_t *rgb, uint32_t w, uint32_t h,
 
 /* ---------------- Streaming Full-Resolution Guided Mertens Engine ---------------- */
 
-static inline void sample_coarse_weights(const coarse_mertens_field_t *cf,
+static S9_JPEG_NOINLINE uint32_t sample_coarse_weights(const coarse_mertens_field_t *cf,
                                          uint32_t x, uint32_t y,
                                          uint32_t full_w, uint32_t full_h,
                                          uint32_t out_w[3]) {
     if (!cf || !cf->valid || cf->w < 2u || cf->h < 2u) {
         out_w[0] = 115u; out_w[1] = 70u; out_w[2] = 70u;
-        return;
+        return 0;
     }
     /* Fixed-point Q8 bilinear interpolation across coarse [cw x ch] grid */
     uint32_t gx_q8 = (uint32_t)(((uint64_t)x * (uint64_t)(cf->w - 1u) * 256ull) / (uint64_t)(full_w > 1u ? full_w - 1u : 1u));
@@ -2655,19 +3468,56 @@ static inline void sample_coarse_weights(const coarse_mertens_field_t *cf,
         uint32_t bot = cf->weights[k][i10] * (256u - fx) + cf->weights[k][i11] * fx;
         out_w[k] = (top * (256u - fy) + bot * fy + 32768u) >> 16;
     }
+    if (!cf->motion) return 0;
+    uint32_t motion = out_w[0];
+    out_w[0] = out_w[1] + out_w[2] < 255 ? 255 - out_w[1] - out_w[2] : 0;
+    return motion;
 }
 
 typedef struct aligned_dec_stream {
     jpeg_stream_dec_t dec;
     int32_t  dx;
     int32_t  dy;
-    int32_t  loaded_mcu;
 } aligned_dec_stream_t;
+
+/* Normalize a coarse corner triplet to Q8 weights summing to exactly 256 (w0 = 256 - w1 - w2). */
+static inline void norm_corner_q8(const uint32_t g[3], uint32_t *out_w1, uint32_t *out_w2) {
+    uint32_t sum = g[0] + g[1] + g[2];
+    if (sum == 0u) { *out_w1 = 0u; *out_w2 = 0u; return; }
+    uint32_t w1 = (g[1] * 256u + (sum >> 1)) / sum;
+    uint32_t w2 = (g[2] * 256u + (sum >> 1)) / sum;
+    if (w1 + w2 > 256u) {
+        if (w1 >= w2) w1 = 256u - w2;
+        else          w2 = 256u - w1;
+    }
+    *out_w1 = w1;
+    *out_w2 = w2;
+}
 
 #if S9_JPEG_NEON && defined(__aarch64__)
 static inline float32x4_t jpeg_fast_rcp_f32(float32x4_t den) {
     float32x4_t r = vrecpeq_f32(den);
     return vmulq_f32(vrecpsq_f32(den, r), r);
+}
+
+static inline void neon_norm3_q8_u16(uint16x8_t w0, uint16x8_t w1, uint16x8_t w2,
+                                     uint16x8_t *o0, uint16x8_t *o1, uint16x8_t *o2) {
+    uint16x8_t sum = vmaxq_u16(vaddq_u16(vaddq_u16(w0, w1), w2), vdupq_n_u16(1u));
+    float32x4_t f256 = vdupq_n_f32(256.0f);
+    float32x4_t inv_lo = vmulq_f32(f256, jpeg_fast_rcp_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(sum)))));
+    float32x4_t inv_hi = vmulq_f32(f256, jpeg_fast_rcp_f32(vcvtq_f32_u32(vmovl_high_u16(sum))));
+    uint16x8_t q1 = vcombine_u16(
+        vmovn_u32(vcvtnq_u32_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(w1))), inv_lo))),
+        vmovn_u32(vcvtnq_u32_f32(vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(w1)), inv_hi))));
+    uint16x8_t q2 = vcombine_u16(
+        vmovn_u32(vcvtnq_u32_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(w2))), inv_lo))),
+        vmovn_u32(vcvtnq_u32_f32(vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(w2)), inv_hi))));
+    uint16x8_t v256 = vdupq_n_u16(256u);
+    q1 = vminq_u16(q1, v256);
+    q2 = vminq_u16(q2, vqsubq_u16(v256, q1));
+    *o1 = q1;
+    *o2 = q2;
+    *o0 = vqsubq_u16(v256, vaddq_u16(q1, q2));
 }
 
 static S9_JPEG_NOINLINE void fuse_mcu_16x8_neon_interior(const yuv422_strip8_t s[3],
@@ -2678,44 +3528,57 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8_neon_interior(const yuv422_strip8_t s
                                                          const uint32_t gw_bl[3],
                                                          const uint32_t gw_br[3],
                                                          int32_t deghost_thr,
+                                                         const uint8_t (*exp_luma)[64],
                                                          const mertens_luts_t *luts,
                                                          uint8_t *out_y,
                                                          uint8_t *out_cb,
                                                          uint8_t *out_cr) {
+    static const uint16_t k_fx[2][8] = {
+        {  16u,  16u,  48u,  48u,  80u,  80u, 112u, 112u },
+        { 144u, 144u, 176u, 176u, 208u, 208u, 240u, 240u }
+    };
     const uint8x16x4_t v_exp64 = vld1q_u8_x4(luts->exp_q8_64);
+    const bool do_dg = (deghost_thr < 500);
+    const bool do_lum_dg = (do_dg && exp_luma != NULL);
+    const uint8x16x4_t v_el1 = do_lum_dg ? vld1q_u8_x4(exp_luma[0]) : v_exp64;
+    const uint8x16x4_t v_el2 = do_lum_dg ? vld1q_u8_x4(exp_luma[1]) : v_exp64;
+    const uint8_t lum_thr_u8 = (uint8_t)((deghost_thr + 6 < 250) ? (deghost_thr + 6) : 250);
     const uint32_t sx_row[3] = {
         (uint32_t)((int32_t)x_base + dxs[0]),
         (uint32_t)((int32_t)x_base + dxs[1]),
         (uint32_t)((int32_t)x_base + dxs[2])
     };
-    const bool do_dg = (deghost_thr < 500);
     const int16_t dg_lim_s = (int16_t)(deghost_thr * 2);
+    const uint16x8_t v_256 = vdupq_n_u16(256u);
+
+    uint32_t tl1, tl2, tr1, tr2, bl1, bl2, br1, br2;
+    norm_corner_q8(gw_tl, &tl1, &tl2);
+    norm_corner_q8(gw_tr, &tr1, &tr2);
+    norm_corner_q8(gw_bl, &bl1, &bl2);
+    norm_corner_q8(gw_br, &br1, &br2);
 
     for (uint32_t r = 0u; r < 8u; ++r) {
         uint32_t ru = (r > 0u) ? (r - 1u) : 0u;
         uint32_t rd = (r < 7u) ? (r + 1u) : 7u;
-        float fy  = (float)(r * 32u + 16u);
-        float ify = 256.0f - fy;
+        uint32_t fy  = r * 32u + 16u;
+        uint32_t ify = 256u - fy;
 
-        float gl[3], gr[3];
-        for (int k = 0; k < 3; ++k) {
-            gl[k] = (float)gw_tl[k] * ify + (float)gw_bl[k] * fy;
-            gr[k] = (float)gw_tr[k] * ify + (float)gw_br[k] * fy;
-        }
+        uint16_t gl1 = (uint16_t)((tl1 * ify + bl1 * fy + 128u) >> 8);
+        uint16_t gr1 = (uint16_t)((tr1 * ify + br1 * fy + 128u) >> 8);
+        uint16_t gl2 = (uint16_t)((tl2 * ify + bl2 * fy + 128u) >> 8);
+        uint16_t gr2 = (uint16_t)((tr2 * ify + br2 * fy + 128u) >> 8);
 
         for (uint32_t half = 0u; half < 2u; ++half) {
             uint32_t xoff = half * 8u;
             uint32_t coff = half * 4u;
             uint16x8_t yb0 = vdupq_n_u16(0u), yb1 = vdupq_n_u16(0u), yb2 = vdupq_n_u16(0u);
             int16x8_t  yd0 = vdupq_n_s16(0),  yd1 = vdupq_n_s16(0),  yd2 = vdupq_n_s16(0);
-            float32x4_t lw0_lo = vdupq_n_f32(1.0f), lw0_hi = vdupq_n_f32(1.0f);
-            float32x4_t lw1_lo = vdupq_n_f32(1.0f), lw1_hi = vdupq_n_f32(1.0f);
-            float32x4_t lw2_lo = vdupq_n_f32(1.0f), lw2_hi = vdupq_n_f32(1.0f);
-            uint32x4_t gm1_lo = vdupq_n_u32(0u), gm1_hi = vdupq_n_u32(0u);
-            uint32x4_t gm2_lo = vdupq_n_u32(0u), gm2_hi = vdupq_n_u32(0u);
+            uint16x8_t lw0 = vdupq_n_u16(1u), lw1 = vdupq_n_u16(1u), lw2 = vdupq_n_u16(1u);
+            uint16x8_t gm1 = vdupq_n_u16(0u), gm2 = vdupq_n_u16(0u);
             int16x8_t rg0 = vdupq_n_s16(0), bg0 = vdupq_n_s16(0);
             uint16x8_t y0_ok = vdupq_n_u16(0u);
-            uint32x4_t cb_u32[3], cr_u32[3];
+            uint8x8_t y0_idx = vdup_n_u8(0u), y0_lum_ok = vdup_n_u8(0u);
+            uint16x4_t cb_u16[3], cr_u16[3];
 
             #pragma clang loop unroll(disable)
             for (int k = 0; k < 3; ++k) {
@@ -2726,12 +3589,12 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8_neon_interior(const yuv422_strip8_t s
                 const uint8_t *crp = strip_cr(&s[k], r) + (sx_row[k] >> 1) + coff;
 
                 uint32_t cb4_raw, cr4_raw;
-                memcpy(&cb4_raw, cbp, 4u);
-                memcpy(&cr4_raw, crp, 4u);
+                __builtin_memcpy(&cb4_raw, cbp, 4u);
+                __builtin_memcpy(&cr4_raw, crp, 4u);
                 uint16x4_t cb4 = vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(cb4_raw))));
                 uint16x4_t cr4 = vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(cr4_raw))));
-                cb_u32[k] = vmovl_u16(cb4);
-                cr_u32[k] = vmovl_u16(cr4);
+                cb_u16[k] = cb4;
+                cr_u16[k] = cr4;
 
                 int16x4_t dcb4 = vsub_s16(vreinterpret_s16_u16(cb4), vdup_n_s16(128));
                 int16x4_t dcr4 = vsub_s16(vreinterpret_s16_u16(cr4), vdup_n_s16(128));
@@ -2756,9 +3619,6 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8_neon_interior(const yuv422_strip8_t s
                 uint8x8_t gk8 = vqmovun_s16(vaddq_s16(ys16, dg_h));
                 uint8x8_t bk8 = vqmovun_s16(vaddq_s16(ys16, db_h));
 
-                int16x8_t rgk = vreinterpretq_s16_u16(vsubl_u8(rk8, gk8));
-                int16x8_t bgk = vreinterpretq_s16_u16(vsubl_u8(bk8, gk8));
-
                 uint8x8_t sat8 = vsub_u8(vmax_u8(rk8, vmax_u8(gk8, bk8)),
                                          vmin_u8(rk8, vmin_u8(gk8, bk8)));
                 uint16x8_t sat = vaddw_u8(vdupq_n_u16(28u), sat8);
@@ -2769,118 +3629,307 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8_neon_interior(const yuv422_strip8_t s
                 uint16x8_t egb  = vshrq_n_u16(vmull_u8(er8, eg8), 8);
                 uint16x8_t ergb = vmaxq_u16(vshrq_n_u16(vmull_u8(vmovn_u16(egb), eb8), 6), vdupq_n_u16(1u));
 
-                uint16x8_t cs = vshrq_n_u16(vmulq_u16(con, sat), 4);
-                uint32x4_t w0 = vmaxq_u32(vshrq_n_u32(vmull_u16(vget_low_u16(cs), vget_low_u16(ergb)), 7), vdupq_n_u32(1u));
-                uint32x4_t w1 = vmaxq_u32(vshrq_n_u32(vmull_high_u16(cs, ergb), 7), vdupq_n_u32(1u));
+                /* 8-wide 16-bit Mertens weight: cs in [168..19668], ergb<<4 in [16..16384] -> w in [1..9834] */
+                int16x8_t cs_s16 = vreinterpretq_s16_u16(vmulq_u16(vshrq_n_u16(con, 1), vshrq_n_u16(sat, 1)));
+                int16x8_t w_s16  = vqrdmulhq_s16(cs_s16, vreinterpretq_s16_u16(vshlq_n_u16(ergb, 4)));
+                uint16x8_t wk    = vmaxq_u16(vreinterpretq_u16_s16(w_s16), vdupq_n_u16(1u));
+
                 if (k == 0) {
-                    w0 = vshrq_n_u32(vmulq_n_u32(w0, 312u), 8);
-                    w1 = vshrq_n_u32(vmulq_n_u32(w1, 312u), 8);
-                    rg0 = rgk;
-                    bg0 = bgk;
+                    /* 1.21875x anchor bias (312/256 = 1 + 7/32) */
+                    wk = vaddq_u16(wk, vreinterpretq_u16_s16(vqrdmulhq_n_s16(vreinterpretq_s16_u16(wk), 7168)));
                     if (do_dg) {
+                        rg0 = vreinterpretq_s16_u16(vsubl_u8(rk8, gk8));
+                        bg0 = vreinterpretq_s16_u16(vsubl_u8(bk8, gk8));
                         y0_ok = vandq_u16(vcgeq_u16(y16, vdupq_n_u16(14u)),
                                           vcleq_u16(y16, vdupq_n_u16(242u)));
+                        if (do_lum_dg) {
+                            y0_idx = vshr_n_u8(yv8, 2);
+                            y0_lum_ok = vand_u8(vcge_u8(yv8, vdup_n_u8(18u)),
+                                                vcle_u8(yv8, vdup_n_u8(236u)));
+                        }
                     }
-                    yb0 = ybk; yd0 = ydk;
-                    lw0_lo = vcvtq_f32_u32(w0); lw0_hi = vcvtq_f32_u32(w1);
+                    yb0 = ybk; yd0 = ydk; lw0 = wk;
                 } else {
-                    float32x4_t flo = vcvtq_f32_u32(w0);
-                    float32x4_t fhi = vcvtq_f32_u32(w1);
-                    uint32x4_t gml = vdupq_n_u32(0u), gmh = vdupq_n_u32(0u);
+                    uint16x8_t gm = vdupq_n_u16(0u);
                     if (do_dg) {
+                        int16x8_t rgk = vreinterpretq_s16_u16(vsubl_u8(rk8, gk8));
+                        int16x8_t bgk = vreinterpretq_s16_u16(vsubl_u8(bk8, gk8));
                         int16x8_t dchr = vaddq_s16(vabdq_s16(rgk, rg0), vabdq_s16(bgk, bg0));
-                        uint16x8_t gm = vandq_u16(y0_ok, vcgtq_s16(dchr, vdupq_n_s16(dg_lim_s)));
-                        gml = vmovl_u16(vget_low_u16(gm));
-                        gmh = vmovl_high_u16(gm);
-                        flo = vbslq_f32(gml, vdupq_n_f32(1.0f), flo);
-                        fhi = vbslq_f32(gmh, vdupq_n_f32(1.0f), fhi);
+                        gm = vandq_u16(y0_ok, vcgtq_s16(dchr, vdupq_n_s16(dg_lim_s)));
+                        if (do_lum_dg) {
+                            uint8x8_t ey = vqtbl4_u8((k == 1) ? v_el1 : v_el2, y0_idx);
+                            uint8x8_t ey_ok = vand_u8(y0_lum_ok,
+                                                      vand_u8(vcge_u8(ey, vdup_n_u8(18u)),
+                                                              vcle_u8(ey, vdup_n_u8(236u))));
+                            uint8x8_t lm8 = vand_u8(ey_ok, vcgt_u8(vabd_u8(yv8, ey), vdup_n_u8(lum_thr_u8)));
+                            gm = vorrq_u16(gm, vreinterpretq_u16_s16(vmovl_s8(vreinterpret_s8_u8(lm8))));
+                        }
+                        wk = vbslq_u16(gm, vdupq_n_u16(1u), wk);
                     }
                     if (k == 1) {
-                        yb1 = ybk; yd1 = ydk; lw1_lo = flo; lw1_hi = fhi; gm1_lo = gml; gm1_hi = gmh;
+                        yb1 = ybk; yd1 = ydk; lw1 = wk; gm1 = gm;
                     } else {
-                        yb2 = ybk; yd2 = ydk; lw2_lo = flo; lw2_hi = fhi; gm2_lo = gml; gm2_hi = gmh;
+                        yb2 = ybk; yd2 = ydk; lw2 = wk; gm2 = gm;
                     }
                 }
             }
 
-            static const float k_fx[2][8] = {
-                {  16.0f,  16.0f,  48.0f,  48.0f,  80.0f,  80.0f, 112.0f, 112.0f },
-                { 144.0f, 144.0f, 176.0f, 176.0f, 208.0f, 208.0f, 240.0f, 240.0f }
-            };
-            float32x4_t fx_lo  = vld1q_f32(k_fx[half] + 0);
-            float32x4_t fx_hi  = vld1q_f32(k_fx[half] + 4);
-            float32x4_t ifx_lo = vsubq_f32(vdupq_n_f32(256.0f), fx_lo);
-            float32x4_t ifx_hi = vsubq_f32(vdupq_n_f32(256.0f), fx_hi);
+            uint16x8_t nw0, nw1, nw2;
+            neon_norm3_q8_u16(lw0, lw1, lw2, &nw0, &nw1, &nw2);
 
-            float32x4_t linv_lo = jpeg_fast_rcp_f32(vaddq_f32(vaddq_f32(lw0_lo, lw1_lo), vaddq_f32(lw2_lo, vdupq_n_f32(1e-6f))));
-            float32x4_t linv_hi = jpeg_fast_rcp_f32(vaddq_f32(vaddq_f32(lw0_hi, lw1_hi), vaddq_f32(lw2_hi, vdupq_n_f32(1e-6f))));
-            lw0_lo = vmulq_f32(lw0_lo, linv_lo); lw0_hi = vmulq_f32(lw0_hi, linv_hi);
-            lw1_lo = vmulq_f32(lw1_lo, linv_lo); lw1_hi = vmulq_f32(lw1_hi, linv_hi);
-            lw2_lo = vmulq_f32(lw2_lo, linv_lo); lw2_hi = vmulq_f32(lw2_hi, linv_hi);
+            uint16x8_t v_fx  = vld1q_u16(k_fx[half]);
+            uint16x8_t v_ifx = vsubq_u16(v_256, v_fx);
+            uint16x8_t g1 = vrshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(v_ifx, gl1), v_fx, gr1), 8);
+            uint16x8_t g2 = vrshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(v_ifx, gl2), v_fx, gr2), 8);
+            uint16x8_t g0 = vqsubq_u16(v_256, vaddq_u16(g1, g2));
 
-            float32x4_t g0_lo = vmlaq_n_f32(vmulq_n_f32(ifx_lo, gl[0]), fx_lo, gr[0]);
-            float32x4_t g0_hi = vmlaq_n_f32(vmulq_n_f32(ifx_hi, gl[0]), fx_hi, gr[0]);
-            float32x4_t g1_lo = vbslq_f32(gm1_lo, vdupq_n_f32(65536.0f), vmlaq_n_f32(vmulq_n_f32(ifx_lo, gl[1]), fx_lo, gr[1]));
-            float32x4_t g1_hi = vbslq_f32(gm1_hi, vdupq_n_f32(65536.0f), vmlaq_n_f32(vmulq_n_f32(ifx_hi, gl[1]), fx_hi, gr[1]));
-            float32x4_t g2_lo = vbslq_f32(gm2_lo, vdupq_n_f32(65536.0f), vmlaq_n_f32(vmulq_n_f32(ifx_lo, gl[2]), fx_lo, gr[2]));
-            float32x4_t g2_hi = vbslq_f32(gm2_hi, vdupq_n_f32(65536.0f), vmlaq_n_f32(vmulq_n_f32(ifx_hi, gl[2]), fx_hi, gr[2]));
+            uint16x8_t bw0, bw1, bw2;
+            if (do_dg && vmaxvq_u16(vorrq_u16(gm1, gm2)) != 0u) {
+                g1 = vbslq_u16(gm1, vdupq_n_u16(1u), g1);
+                g2 = vbslq_u16(gm2, vdupq_n_u16(1u), g2);
+                bw0 = vrshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(g0, 159u), nw0, 97u), 8);
+                bw1 = vrshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(g1, 159u), nw1, 97u), 8);
+                bw2 = vrshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(g2, 159u), nw2, 97u), 8);
+                neon_norm3_q8_u16(bw0, bw1, bw2, &bw0, &bw1, &bw2);
+            } else {
+                /* Sum of g_k == 256 and sum of nw_k == 256 -> (159*g + 97*nw)>>8 already sums to 256! */
+                bw1 = vrshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(g1, 159u), nw1, 97u), 8);
+                bw2 = vrshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(g2, 159u), nw2, 97u), 8);
+                bw1 = vminq_u16(bw1, v_256);
+                bw2 = vminq_u16(bw2, vqsubq_u16(v_256, bw1));
+                bw0 = vqsubq_u16(v_256, vaddq_u16(bw1, bw2));
+            }
 
-            const float gs = 159.0f / 65536.0f;
-            const float ls = 97.0f;
-            float32x4_t bw0_lo = vmlaq_n_f32(vmulq_n_f32(g0_lo, gs), lw0_lo, ls);
-            float32x4_t bw0_hi = vmlaq_n_f32(vmulq_n_f32(g0_hi, gs), lw0_hi, ls);
-            float32x4_t bw1_lo = vmlaq_n_f32(vmulq_n_f32(g1_lo, gs), lw1_lo, ls);
-            float32x4_t bw1_hi = vmlaq_n_f32(vmulq_n_f32(g1_hi, gs), lw1_hi, ls);
-            float32x4_t bw2_lo = vmlaq_n_f32(vmulq_n_f32(g2_lo, gs), lw2_lo, ls);
-            float32x4_t bw2_hi = vmlaq_n_f32(vmulq_n_f32(g2_hi, gs), lw2_hi, ls);
+            /* Pure 8-wide 16-bit base + 1.125x detail luminance blend */
+            uint16x8_t base = vrshrq_n_u16(
+                vmlaq_u16(vmlaq_u16(vmulq_u16(bw0, yb0), bw1, yb1), bw2, yb2), 8);
+            int16x8_t det = vmlaq_s16(
+                vmlaq_s16(vmulq_s16(vreinterpretq_s16_u16(vshrq_n_u16(nw0, 1)), yd0),
+                          vreinterpretq_s16_u16(vshrq_n_u16(nw1, 1)), yd1),
+                vreinterpretq_s16_u16(vshrq_n_u16(nw2, 1)), yd2);
+            int16x8_t det_boost = vrshrq_n_s16(vaddq_s16(det, vrshrq_n_s16(det, 3)), 7);
+            vst1_u8(out_y + r * 16u + xoff, vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(base), det_boost)));
 
-            float32x4_t binv_lo = jpeg_fast_rcp_f32(vaddq_f32(vaddq_f32(bw0_lo, bw1_lo), vaddq_f32(bw2_lo, vdupq_n_f32(1e-6f))));
-            float32x4_t binv_hi = jpeg_fast_rcp_f32(vaddq_f32(vaddq_f32(bw0_hi, bw1_hi), vaddq_f32(bw2_hi, vdupq_n_f32(1e-6f))));
-            bw0_lo = vmulq_f32(bw0_lo, binv_lo); bw0_hi = vmulq_f32(bw0_hi, binv_hi);
-            bw1_lo = vmulq_f32(bw1_lo, binv_lo); bw1_hi = vmulq_f32(bw1_hi, binv_hi);
-            bw2_lo = vmulq_f32(bw2_lo, binv_lo); bw2_hi = vmulq_f32(bw2_hi, binv_hi);
-
-            float32x4_t base_lo = vmlaq_f32(vmlaq_f32(vmulq_f32(bw0_lo, vcvtq_f32_u32(vmovl_u16(vget_low_u16(yb0)))),
-                                                      bw1_lo, vcvtq_f32_u32(vmovl_u16(vget_low_u16(yb1)))),
-                                            bw2_lo, vcvtq_f32_u32(vmovl_u16(vget_low_u16(yb2))));
-            float32x4_t base_hi = vmlaq_f32(vmlaq_f32(vmulq_f32(bw0_hi, vcvtq_f32_u32(vmovl_high_u16(yb0))),
-                                                      bw1_hi, vcvtq_f32_u32(vmovl_high_u16(yb1))),
-                                            bw2_hi, vcvtq_f32_u32(vmovl_high_u16(yb2)));
-            float32x4_t det_lo  = vmlaq_f32(vmlaq_f32(vmulq_f32(lw0_lo, vcvtq_f32_s32(vmovl_s16(vget_low_s16(yd0)))),
-                                                      lw1_lo, vcvtq_f32_s32(vmovl_s16(vget_low_s16(yd1)))),
-                                            lw2_lo, vcvtq_f32_s32(vmovl_s16(vget_low_s16(yd2))));
-            float32x4_t det_hi  = vmlaq_f32(vmlaq_f32(vmulq_f32(lw0_hi, vcvtq_f32_s32(vmovl_high_s16(yd0))),
-                                                      lw1_hi, vcvtq_f32_s32(vmovl_high_s16(yd1))),
-                                            lw2_hi, vcvtq_f32_s32(vmovl_high_s16(yd2)));
-
-            float32x4_t outf_lo = vminq_f32(vmaxq_f32(vmlaq_n_f32(base_lo, det_lo, 1.125f), vdupq_n_f32(0.0f)), vdupq_n_f32(255.0f));
-            float32x4_t outf_hi = vminq_f32(vmaxq_f32(vmlaq_n_f32(base_hi, det_hi, 1.125f), vdupq_n_f32(0.0f)), vdupq_n_f32(255.0f));
-            uint16x4_t oy_lo = vmovn_u32(vcvtq_u32_f32(vaddq_f32(outf_lo, vdupq_n_f32(0.5f))));
-            uint16x4_t oy_hi = vmovn_u32(vcvtq_u32_f32(vaddq_f32(outf_hi, vdupq_n_f32(0.5f))));
-            vst1_u8(out_y + r * 16u + xoff, vmovn_u16(vcombine_u16(oy_lo, oy_hi)));
-
-            float32x4_t cw0 = vmulq_n_f32(vpaddq_f32(bw0_lo, bw0_hi), 0.5f);
-            float32x4_t cw1 = vmulq_n_f32(vpaddq_f32(bw1_lo, bw1_hi), 0.5f);
-            float32x4_t cw2 = vmulq_n_f32(vpaddq_f32(bw2_lo, bw2_hi), 0.5f);
-
-            float32x4_t fcb = vminq_f32(vmaxq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(cw0, vcvtq_f32_u32(cb_u32[0])),
-                                                                      cw1, vcvtq_f32_u32(cb_u32[1])),
-                                                            cw2, vcvtq_f32_u32(cb_u32[2])),
-                                                  vdupq_n_f32(0.0f)), vdupq_n_f32(255.0f));
-            float32x4_t fcr = vminq_f32(vmaxq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(cw0, vcvtq_f32_u32(cr_u32[0])),
-                                                                      cw1, vcvtq_f32_u32(cr_u32[1])),
-                                                            cw2, vcvtq_f32_u32(cr_u32[2])),
-                                                  vdupq_n_f32(0.0f)), vdupq_n_f32(255.0f));
-            uint8x8_t ocb8 = vmovn_u16(vcombine_u16(vmovn_u32(vcvtq_u32_f32(vaddq_f32(fcb, vdupq_n_f32(0.5f)))), vdup_n_u16(0u)));
-            uint8x8_t ocr8 = vmovn_u16(vcombine_u16(vmovn_u32(vcvtq_u32_f32(vaddq_f32(fcr, vdupq_n_f32(0.5f)))), vdup_n_u16(0u)));
+            /* Pure 4-wide 16-bit chroma blend (exact sum cw0+cw1+cw2 == 256) */
+            uint16x4_t v_256_4 = vdup_n_u16(256u);
+            uint16x4_t cw1 = vrshr_n_u16(vpadd_u16(vget_low_u16(bw1), vget_high_u16(bw1)), 1);
+            uint16x4_t cw2 = vrshr_n_u16(vpadd_u16(vget_low_u16(bw2), vget_high_u16(bw2)), 1);
+            cw2 = vmin_u16(cw2, vqsub_u16(v_256_4, cw1));
+            uint16x4_t cw0 = vqsub_u16(v_256_4, vadd_u16(cw1, cw2));
+            uint16x4_t scb = vrshr_n_u16(vmla_u16(vmla_u16(vmul_u16(cw0, cb_u16[0]), cw1, cb_u16[1]), cw2, cb_u16[2]), 8);
+            uint16x4_t scr = vrshr_n_u16(vmla_u16(vmla_u16(vmul_u16(cw0, cr_u16[0]), cw1, cr_u16[1]), cw2, cr_u16[2]), 8);
+            uint8x8_t ocb8 = vqmovn_u16(vcombine_u16(scb, vdup_n_u16(0u)));
+            uint8x8_t ocr8 = vqmovn_u16(vcombine_u16(scr, vdup_n_u16(0u)));
             uint32_t cb_out4 = vget_lane_u32(vreinterpret_u32_u8(ocb8), 0);
             uint32_t cr_out4 = vget_lane_u32(vreinterpret_u32_u8(ocr8), 0);
-            memcpy(out_cb + r * 8u + coff, &cb_out4, 4u);
-            memcpy(out_cr + r * 8u + coff, &cr_out4, 4u);
+            __builtin_memcpy(out_cb + r * 8u + coff, &cb_out4, 4u);
+            __builtin_memcpy(out_cr + r * 8u + coff, &cr_out4, 4u);
         }
     }
 }
 #endif
+
+#if S9_JPEG_NEON && defined(__aarch64__)
+/* Pure-integer NEON coarse-guided fusion kernel for Fast Fuse mode (~7x faster than full Mertens). */
+static S9_JPEG_NOINLINE void fuse_mcu_16x8_neon_fast(const yuv422_strip8_t s[3],
+                                                     const int32_t dxs[3],
+                                                     uint32_t x_base,
+                                                     const uint32_t gw_tl[3],
+                                                     const uint32_t gw_tr[3],
+                                                     const uint32_t gw_bl[3],
+                                                     const uint32_t gw_br[3],
+                                                     int32_t deghost_thr,
+                                                     const uint8_t (*exp_luma)[64],
+                                                     uint8_t *out_y,
+                                                     uint8_t *out_cb,
+                                                     uint8_t *out_cr) {
+    static const uint16_t k_fx_lo[8]  = {  8, 24, 40, 56, 72, 88, 104, 120 };
+    static const uint16_t k_fx_hi[8]  = { 136, 152, 168, 184, 200, 216, 232, 248 };
+    const uint16x8_t v_fx_lo  = vld1q_u16(k_fx_lo);
+    const uint16x8_t v_fx_hi  = vld1q_u16(k_fx_hi);
+    const uint16x8_t v_ifx_lo = vsubq_u16(vdupq_n_u16(256u), v_fx_lo);
+    const uint16x8_t v_ifx_hi = vsubq_u16(vdupq_n_u16(256u), v_fx_hi);
+    const uint16x8_t v_256    = vdupq_n_u16(256u);
+
+    uint32_t tl1, tl2, tr1, tr2, bl1, bl2, br1, br2;
+    norm_corner_q8(gw_tl, &tl1, &tl2);
+    norm_corner_q8(gw_tr, &tr1, &tr2);
+    norm_corner_q8(gw_bl, &bl1, &bl2);
+    norm_corner_q8(gw_br, &br1, &br2);
+
+    const bool do_lum_dg = (deghost_thr < 500 && exp_luma != NULL);
+    uint8x16x4_t v_el1, v_el2;
+    if (do_lum_dg) {
+        v_el1 = vld1q_u8_x4(exp_luma[0]);
+        v_el2 = vld1q_u8_x4(exp_luma[1]);
+    }
+    const uint8_t lum_thr_u8 = (uint8_t)((deghost_thr + 6 < 250) ? (deghost_thr + 6) : 250);
+
+    const uint32_t sx0 = (uint32_t)((int32_t)x_base + dxs[0]);
+    const uint32_t sx1 = (uint32_t)((int32_t)x_base + dxs[1]);
+    const uint32_t sx2 = (uint32_t)((int32_t)x_base + dxs[2]);
+    const uint32_t cx0 = sx0 >> 1, cx1 = sx1 >> 1, cx2 = sx2 >> 1;
+
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        uint32_t fy  = r * 32u + 16u;
+        uint32_t ify = 256u - fy;
+        uint16_t l1 = (uint16_t)((tl1 * ify + bl1 * fy + 128u) >> 8);
+        uint16_t r1 = (uint16_t)((tr1 * ify + br1 * fy + 128u) >> 8);
+        uint16_t l2 = (uint16_t)((tl2 * ify + bl2 * fy + 128u) >> 8);
+        uint16_t r2 = (uint16_t)((tr2 * ify + br2 * fy + 128u) >> 8);
+
+        uint16x8_t w1_lo = vrshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(v_ifx_lo, l1), v_fx_lo, r1), 8);
+        uint16x8_t w1_hi = vrshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(v_ifx_hi, l1), v_fx_hi, r1), 8);
+        uint16x8_t w2_lo = vrshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(v_ifx_lo, l2), v_fx_lo, r2), 8);
+        uint16x8_t w2_hi = vrshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(v_ifx_hi, l2), v_fx_hi, r2), 8);
+        w2_lo = vminq_u16(w2_lo, vqsubq_u16(v_256, w1_lo));
+        w2_hi = vminq_u16(w2_hi, vqsubq_u16(v_256, w1_hi));
+        uint16x8_t w0_lo = vqsubq_u16(v_256, vaddq_u16(w1_lo, w2_lo));
+        uint16x8_t w0_hi = vqsubq_u16(v_256, vaddq_u16(w1_hi, w2_hi));
+
+        uint8x16_t y0 = vld1q_u8(strip_y(&s[0], r) + sx0);
+        uint8x16_t y1 = vld1q_u8(strip_y(&s[1], r) + sx1);
+        uint8x16_t y2 = vld1q_u8(strip_y(&s[2], r) + sx2);
+
+        if (do_lum_dg) {
+            uint8x16_t idx   = vshrq_n_u8(y0, 2);
+            uint8x16_t y0_ok = vandq_u8(vcgeq_u8(y0, vdupq_n_u8(18u)), vcleq_u8(y0, vdupq_n_u8(236u)));
+            uint8x16_t ey1   = vqtbl4q_u8(v_el1, idx);
+            uint8x16_t ey2   = vqtbl4q_u8(v_el2, idx);
+            uint8x16_t m1    = vandq_u8(vandq_u8(y0_ok, vandq_u8(vcgeq_u8(ey1, vdupq_n_u8(18u)), vcleq_u8(ey1, vdupq_n_u8(236u)))),
+                                        vcgtq_u8(vabdq_u8(y1, ey1), vdupq_n_u8(lum_thr_u8)));
+            uint8x16_t m2    = vandq_u8(vandq_u8(y0_ok, vandq_u8(vcgeq_u8(ey2, vdupq_n_u8(18u)), vcleq_u8(ey2, vdupq_n_u8(236u)))),
+                                        vcgtq_u8(vabdq_u8(y2, ey2), vdupq_n_u8(lum_thr_u8)));
+            uint16x8_t m1_lo = vreinterpretq_u16_s16(vmovl_s8(vreinterpret_s8_u8(vget_low_u8(m1))));
+            uint16x8_t m1_hi = vreinterpretq_u16_s16(vmovl_high_s8(vreinterpretq_s8_u8(m1)));
+            uint16x8_t m2_lo = vreinterpretq_u16_s16(vmovl_s8(vreinterpret_s8_u8(vget_low_u8(m2))));
+            uint16x8_t m2_hi = vreinterpretq_u16_s16(vmovl_high_s8(vreinterpretq_s8_u8(m2)));
+            w0_lo = vaddq_u16(w0_lo, vandq_u16(w1_lo, m1_lo));
+            w0_hi = vaddq_u16(w0_hi, vandq_u16(w1_hi, m1_hi));
+            w1_lo = vbicq_u16(w1_lo, m1_lo);
+            w1_hi = vbicq_u16(w1_hi, m1_hi);
+            w0_lo = vaddq_u16(w0_lo, vandq_u16(w2_lo, m2_lo));
+            w0_hi = vaddq_u16(w0_hi, vandq_u16(w2_hi, m2_hi));
+            w2_lo = vbicq_u16(w2_lo, m2_lo);
+            w2_hi = vbicq_u16(w2_hi, m2_hi);
+        }
+
+        uint16x8_t sy_lo = vmlaq_u16(vmlaq_u16(vmulq_u16(w0_lo, vmovl_u8(vget_low_u8(y0))),
+                                               w1_lo, vmovl_u8(vget_low_u8(y1))),
+                                     w2_lo, vmovl_u8(vget_low_u8(y2)));
+        uint16x8_t sy_hi = vmlaq_u16(vmlaq_u16(vmulq_u16(w0_hi, vmovl_high_u8(y0)),
+                                               w1_hi, vmovl_high_u8(y1)),
+                                     w2_hi, vmovl_high_u8(y2));
+        vst1q_u8(out_y + r * 16u, vcombine_u8(vrshrn_n_u16(sy_lo, 8), vrshrn_n_u16(sy_hi, 8)));
+
+        uint16x8_t cw1 = vrshrq_n_u16(vpaddq_u16(w1_lo, w1_hi), 1);
+        uint16x8_t cw2 = vrshrq_n_u16(vpaddq_u16(w2_lo, w2_hi), 1);
+        cw2 = vminq_u16(cw2, vqsubq_u16(v_256, cw1));
+        uint16x8_t cw0 = vqsubq_u16(v_256, vaddq_u16(cw1, cw2));
+
+        uint16x8_t scb = vmlaq_u16(vmlaq_u16(vmulq_u16(cw0, vmovl_u8(vld1_u8(strip_cb(&s[0], r) + cx0))),
+                                             cw1, vmovl_u8(vld1_u8(strip_cb(&s[1], r) + cx1))),
+                                   cw2, vmovl_u8(vld1_u8(strip_cb(&s[2], r) + cx2)));
+        uint16x8_t scr = vmlaq_u16(vmlaq_u16(vmulq_u16(cw0, vmovl_u8(vld1_u8(strip_cr(&s[0], r) + cx0))),
+                                             cw1, vmovl_u8(vld1_u8(strip_cr(&s[1], r) + cx1))),
+                                   cw2, vmovl_u8(vld1_u8(strip_cr(&s[2], r) + cx2)));
+        vst1_u8(out_cb + r * 8u, vrshrn_n_u16(scb, 8));
+        vst1_u8(out_cr + r * 8u, vrshrn_n_u16(scr, 8));
+    }
+}
+#endif
+
+static S9_JPEG_NOINLINE void fuse_mcu_16x8_fast(const yuv422_strip8_t s[3],
+                                                const int32_t dxs[3],
+                                                uint32_t x_base,
+                                                uint32_t w,
+                                                const uint32_t gw_tl[3],
+                                                const uint32_t gw_tr[3],
+                                                const uint32_t gw_bl[3],
+                                                const uint32_t gw_br[3],
+                                                int32_t deghost_thr,
+                                                const uint8_t (*exp_luma)[64],
+                                                uint8_t *out_y,
+                                                uint8_t *out_cb,
+                                                uint8_t *out_cr) {
+    bool interior_mcu = ((int32_t)x_base + dxs[0] >= 0 && (int32_t)x_base + 16 + dxs[0] <= (int32_t)w &&
+                         (int32_t)x_base + dxs[1] >= 0 && (int32_t)x_base + 16 + dxs[1] <= (int32_t)w &&
+                         (int32_t)x_base + dxs[2] >= 0 && (int32_t)x_base + 16 + dxs[2] <= (int32_t)w);
+#if S9_JPEG_NEON && defined(__aarch64__)
+    if (interior_mcu) {
+        fuse_mcu_16x8_neon_fast(s, dxs, x_base, gw_tl, gw_tr, gw_bl, gw_br,
+                                deghost_thr, exp_luma, out_y, out_cb, out_cr);
+        return;
+    }
+#endif
+    uint32_t tl1, tl2, tr1, tr2, bl1, bl2, br1, br2;
+    norm_corner_q8(gw_tl, &tl1, &tl2);
+    norm_corner_q8(gw_tr, &tr1, &tr2);
+    norm_corner_q8(gw_bl, &bl1, &bl2);
+    norm_corner_q8(gw_br, &br1, &br2);
+    const bool do_lum_dg = (deghost_thr < 500 && exp_luma != NULL);
+    const int32_t lum_thr = deghost_thr + 6;
+
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        uint32_t fy = r * 32u + 16u, ify = 256u - fy;
+        uint32_t l1 = (tl1 * ify + bl1 * fy + 128u) >> 8;
+        uint32_t r1 = (tr1 * ify + br1 * fy + 128u) >> 8;
+        uint32_t l2 = (tl2 * ify + bl2 * fy + 128u) >> 8;
+        uint32_t r2 = (tr2 * ify + br2 * fy + 128u) >> 8;
+        const uint8_t *yrs[3] = { strip_y(&s[0], r),  strip_y(&s[1], r),  strip_y(&s[2], r) };
+        const uint8_t *cbs[3] = { strip_cb(&s[0], r), strip_cb(&s[1], r), strip_cb(&s[2], r) };
+        const uint8_t *crs[3] = { strip_cr(&s[0], r), strip_cr(&s[1], r), strip_cr(&s[2], r) };
+
+        for (uint32_t c = 0u; c < 16u; c += 2u) {
+            uint32_t cw0 = 0u, cw1 = 0u, cw2 = 0u;
+            uint8_t cbk[3], crk[3];
+            int32_t sx_pair[3];
+            for (int k = 0; k < 3; ++k) {
+                int32_t sx0 = (int32_t)(x_base + c) + dxs[k];
+                if (!interior_mcu) {
+                    if (sx0 < 0) sx0 = 0; else if (sx0 >= (int32_t)w) sx0 = (int32_t)w - 1;
+                }
+                sx_pair[k] = sx0;
+                uint32_t cx = (uint32_t)sx0 >> 1;
+                cbk[k] = cbs[k][cx];
+                crk[k] = crs[k][cx];
+            }
+            for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                uint32_t fx = (c + sub) * 16u + 8u, ifx = 256u - fx;
+                uint32_t w1 = (l1 * ifx + r1 * fx + 128u) >> 8;
+                uint32_t w2 = (l2 * ifx + r2 * fx + 128u) >> 8;
+                if (w1 > 256u) w1 = 256u;
+                if (w1 + w2 > 256u) w2 = 256u - w1;
+                uint32_t w0 = 256u - w1 - w2;
+                int32_t sx0 = sx_pair[0] + (int32_t)sub;
+                int32_t sx1 = sx_pair[1] + (int32_t)sub;
+                int32_t sx2 = sx_pair[2] + (int32_t)sub;
+                if (!interior_mcu) {
+                    if (sx0 >= (int32_t)w) sx0 = (int32_t)w - 1;
+                    if (sx1 >= (int32_t)w) sx1 = (int32_t)w - 1;
+                    if (sx2 >= (int32_t)w) sx2 = (int32_t)w - 1;
+                }
+                uint32_t y0 = yrs[0][sx0], y1 = yrs[1][sx1], y2 = yrs[2][sx2];
+                if (do_lum_dg && y0 >= 18u && y0 <= 236u) {
+                    uint8_t ey1 = exp_luma[0][y0 >> 2];
+                    if (ey1 >= 18u && ey1 <= 236u) {
+                        int32_t d = (int32_t)y1 - (int32_t)ey1;
+                        if (d < -lum_thr || d > lum_thr) { w0 += w1; w1 = 0u; }
+                    }
+                    uint8_t ey2 = exp_luma[1][y0 >> 2];
+                    if (ey2 >= 18u && ey2 <= 236u) {
+                        int32_t d = (int32_t)y2 - (int32_t)ey2;
+                        if (d < -lum_thr || d > lum_thr) { w0 += w2; w2 = 0u; }
+                    }
+                }
+                out_y[r * 16u + c + sub] = (uint8_t)((w0 * y0 + w1 * y1 + w2 * y2 + 128u) >> 8);
+                cw0 += w0; cw1 += w1; cw2 += w2;
+            }
+            out_cb[r * 8u + (c >> 1)] = (uint8_t)((cw0 * cbk[0] + cw1 * cbk[1] + cw2 * cbk[2] + 256u) >> 9);
+            out_cr[r * 8u + (c >> 1)] = (uint8_t)((cw0 * crk[0] + cw1 * crk[1] + cw2 * crk[2] + 256u) >> 9);
+        }
+    }
+}
 
 static S9_JPEG_NOINLINE void fuse_mcu_16x8(const yuv422_strip8_t s[3],
                                            const int32_t dxs[3],
@@ -2891,6 +3940,7 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8(const yuv422_strip8_t s[3],
                                            const uint32_t gw_bl[3],
                                            const uint32_t gw_br[3],
                                            int32_t deghost_thr,
+                                           const uint8_t (*exp_luma)[64],
                                            const mertens_luts_t *luts,
                                            uint8_t *out_y,
                                            uint8_t *out_cb,
@@ -2901,7 +3951,7 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8(const yuv422_strip8_t s[3],
 #if S9_JPEG_NEON && defined(__aarch64__)
     if (interior_mcu) {
         fuse_mcu_16x8_neon_interior(s, dxs, x_base, gw_tl, gw_tr, gw_bl, gw_br,
-                                    deghost_thr, luts, out_y, out_cb, out_cr);
+                                    deghost_thr, exp_luma, luts, out_y, out_cb, out_cr);
         return;
     }
 #endif
@@ -2986,12 +4036,21 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8(const yuv422_strip8_t s[3],
                 if (deghost_thr < 500 && yc[0] >= 14 && yc[0] <= 242) {
                     int32_t rg0 = (int32_t)rk[0] - (int32_t)gk[0];
                     int32_t bg0 = (int32_t)bk[0] - (int32_t)gk[0];
+                    int32_t lum_thr = deghost_thr + 6;
                     for (int k = 1; k < 3; ++k) {
                         int32_t dchr = ((int32_t)rk[k] - (int32_t)gk[k]) - rg0;
                         if (dchr < 0) dchr = -dchr;
                         int32_t dchb = ((int32_t)bk[k] - (int32_t)gk[k]) - bg0;
                         if (dchb < 0) dchb = -dchb;
-                        if (dchr + dchb > deghost_thr * 2) {
+                        bool ghost = (dchr + dchb > deghost_thr * 2);
+                        if (!ghost && exp_luma && yc[0] >= 18 && yc[0] <= 236) {
+                            uint8_t ey = exp_luma[k - 1][(uint32_t)yc[0] >> 2];
+                            if (ey >= 18u && ey <= 236u) {
+                                int32_t dl = yc[k] - (int32_t)ey;
+                                if (dl < -lum_thr || dl > lum_thr) ghost = true;
+                            }
+                        }
+                        if (ghost) {
                             lw[k] = 1u;
                             gw[k] = 1u;
                         }
@@ -3038,6 +4097,64 @@ static S9_JPEG_NOINLINE void fuse_mcu_16x8(const yuv422_strip8_t s[3],
     }
 }
 
+/*
+ * Bit-exact shifted MCU skip bitmap for source MCU row `mr_s` of frame `k` (dx_k, dy_k).
+ * Marks source MCU `mc_s` skippable ONLY if every output MCU that can sample it (including
+ * the +-1 px Laplacian halo and vertical carry row when dy_k % 8 != 0) has all 4 coarse
+ * motion corners == 255u (and thus skips reading frames 1 & 2 completely).
+ */
+static void mark_unused_mcus(const coarse_mertens_field_t *coarse, uint32_t w, uint32_t h,
+                             int32_t mr_s, int32_t mcu_rows, int32_t dx_k, int32_t dy_k,
+                             uint8_t *skip) {
+    memset(skip, 0, 64u);
+    if (mr_s <= 0 || mr_s >= mcu_rows - 1) return; /* never skip clamped edge rows */
+
+    int32_t y_out_lo = mr_s * 8 - dy_k;
+    int32_t y_out_hi = mr_s * 8 + 7 - dy_k;
+    if (y_out_lo < 0 || y_out_hi >= (int32_t)h) return;
+
+    uint32_t mr_lo = (uint32_t)(y_out_lo >> 3);
+    uint32_t mr_hi = (uint32_t)(y_out_hi >> 3);
+    uint32_t y0 = mr_lo * 8u;
+    uint32_t y1 = (mr_lo + 1u) * 8u;
+    uint32_t y2 = (mr_hi + 1u) * 8u;
+    if (y0 >= h) y0 = h - 1u;
+    if (y1 >= h) y1 = h - 1u;
+    if (y2 >= h) y2 = h - 1u;
+
+    uint32_t cols = (w + 15u) / 16u;
+    uint8_t bnd_ok[64]; /* bit `i` == 1 iff output boundary x = i*16 is 255 at y0, y1, y2 */
+    memset(bnd_ok, 0, sizeof(bnd_ok));
+    uint32_t weights[3];
+    for (uint32_t i = 0u; i <= cols && i < 8u * sizeof(bnd_ok); ++i) {
+        uint32_t x = (i == cols) ? (w - 1u) : (i * 16u);
+        if (sample_coarse_weights(coarse, x, y0, w, h, weights) == 255u &&
+            sample_coarse_weights(coarse, x, y1, w, h, weights) == 255u &&
+            (y2 == y1 || sample_coarse_weights(coarse, x, y2, w, h, weights) == 255u)) {
+            bnd_ok[i >> 3] |= (uint8_t)(1u << (i & 7u));
+        }
+    }
+
+    for (uint32_t mc_s = 0u; mc_s < cols && mc_s < 8u * 64u; ++mc_s) {
+        int32_t x_lo = (int32_t)(mc_s * 16u) - 1 - dx_k;
+        int32_t x_hi = (int32_t)(mc_s * 16u) + 16 - dx_k;
+        if (x_lo < 0 || x_hi >= (int32_t)w) continue; /* never skip clamped edge cols */
+        uint32_t b_lo = (uint32_t)x_lo >> 4;
+        uint32_t b_hi = ((uint32_t)x_hi >> 4) + 1u;
+        if (b_hi > cols || b_hi >= 8u * sizeof(bnd_ok)) continue;
+        bool all_255 = true;
+        for (uint32_t b = b_lo; b <= b_hi; ++b) {
+            if ((bnd_ok[b >> 3] & (uint8_t)(1u << (b & 7u))) == 0u) {
+                all_255 = false;
+                break;
+            }
+        }
+        if (all_255) {
+            skip[mc_s >> 3] |= (uint8_t)(1u << (mc_s & 7u));
+        }
+    }
+}
+
 static S9_JPEG_NOINLINE int decode_aligned_strip_row(aligned_dec_stream_t streams[3],
                                                      const int32_t rem_ys[3],
                                                      int32_t loaded_mcu[3],
@@ -3046,14 +4163,21 @@ static S9_JPEG_NOINLINE int decode_aligned_strip_row(aligned_dec_stream_t stream
                                                      uint8_t *const prev_buf[3],
                                                      uint32_t pw,
                                                      int32_t mcu_rows,
-                                                     int32_t mr) {
+                                                     int32_t mr,
+                                                     const coarse_mertens_field_t *coarse) {
     int rc = S9_OK;
+    uint8_t skip[64];
     for (int k = 0; k < 3; ++k) {
         int32_t target_y = mr * 8 + streams[k].dy;
         int32_t m0 = (target_y >= 0) ? (target_y >> 3) : -(((-target_y) + 7) >> 3);
         int32_t rem = rem_ys[k];
         int32_t c0 = (m0 < 0) ? 0 : ((m0 >= mcu_rows) ? (mcu_rows - 1) : m0);
         int32_t c1 = (m0 + 1 < 0) ? 0 : ((m0 + 1 >= mcu_rows) ? (mcu_rows - 1) : (m0 + 1));
+
+        jpeg_stream_dec_t *d = &streams[k].dec;
+        bool can_selective = (k != 0 && streams[0].dx == 0 && streams[0].dy == 0 &&
+                              coarse != NULL && coarse->motion &&
+                              d->max_h == 2 && d->max_v == 1 && d->mcu_cols <= 8u * sizeof(skip) - 1u);
 
         yuv422_strip8_t ast = { dst_buf[k], pw };
         if (rem == 0) {
@@ -3063,9 +4187,14 @@ static S9_JPEG_NOINLINE int decode_aligned_strip_row(aligned_dec_stream_t stream
                 }
             } else {
                 while (loaded_mcu[k] < c0) {
-                    rc = jpeg_dec_read_strip8(&streams[k].dec, &ast);
+                    int32_t next_mr_s = loaded_mcu[k] + 1;
+                    if (can_selective) {
+                        mark_unused_mcus(coarse, d->width, d->height, next_mr_s, mcu_rows,
+                                         streams[k].dx, streams[k].dy, skip);
+                    }
+                    rc = jpeg_dec_read_strip8(d, &ast, can_selective ? skip : NULL);
                     if (rc != S9_OK) break;
-                    loaded_mcu[k] += 1;
+                    loaded_mcu[k] = next_mr_s;
                 }
             }
         } else {
@@ -3076,9 +4205,14 @@ static S9_JPEG_NOINLINE int decode_aligned_strip_row(aligned_dec_stream_t stream
             uint8_t *ccr_base = ccb_base + top_n * (pw >> 1);
 
             while (loaded_mcu[k] < c0) {
-                rc = jpeg_dec_read_strip8(&streams[k].dec, &ast);
+                int32_t next_mr_s = loaded_mcu[k] + 1;
+                if (can_selective) {
+                    mark_unused_mcus(coarse, d->width, d->height, next_mr_s, mcu_rows,
+                                     streams[k].dx, streams[k].dy, skip);
+                }
+                rc = jpeg_dec_read_strip8(d, &ast, can_selective ? skip : NULL);
                 if (rc != S9_OK) break;
-                loaded_mcu[k] += 1;
+                loaded_mcu[k] = next_mr_s;
                 if (loaded_mcu[k] == c0) {
                     for (uint32_t r = 0u; r < top_n; ++r) {
                         memcpy(cy_base  + r * pw,         strip_y(&ast, (uint32_t)rem + r),  pw);
@@ -3098,7 +4232,12 @@ static S9_JPEG_NOINLINE int decode_aligned_strip_row(aligned_dec_stream_t stream
                 }
             } else {
                 if (loaded_mcu[k] < c1) {
-                    rc = jpeg_dec_read_strip8(&streams[k].dec, &ast);
+                    int32_t next_mr_s = loaded_mcu[k] + 1;
+                    if (can_selective) {
+                        mark_unused_mcus(coarse, d->width, d->height, next_mr_s, mcu_rows,
+                                         streams[k].dx, streams[k].dy, skip);
+                    }
+                    rc = jpeg_dec_read_strip8(d, &ast, can_selective ? skip : NULL);
                     if (rc != S9_OK) break;
                     loaded_mcu[k] = c1;
                 }
@@ -3137,6 +4276,322 @@ static S9_JPEG_NOINLINE int decode_aligned_strip_row(aligned_dec_stream_t stream
     return rc;
 }
 
+/* Interpolate at pixel centers; left and right are Q3 alpha values. */
+static inline void blend_anchor_row(uint8_t *dst, const uint8_t *src, unsigned len,
+                                    int left, int right) {
+    int step = (right - left) * (16 / (int)len);
+    int a = left * 32 + step;
+    for (unsigned j = 0; j < len; ++j, a += 2 * step) {
+        unsigned alpha = (unsigned)(a + 128) >> 8;
+        dst[j] = (uint8_t)((alpha * src[j] + (255 - alpha) * dst[j] + 127) / 255);
+    }
+}
+
+/* ---------------- Ultra HDR Single-Pass Streaming 1/8-Res Gain Map Encoder ---------------- */
+
+static double uhdr_log2_pos(double x) {
+    if (x <= 1e-12) return -40.0;
+    union { double d; uint64_t u; } bits = { x };
+    int e = (int)((bits.u >> 52) & 0x7FFull) - 1023;
+    bits.u = (bits.u & 0x000FFFFFFFFFFFFFull) | 0x3FF0000000000000ull;
+    double z  = (bits.d - 1.0) / (bits.d + 1.0);
+    double z2 = z * z;
+    double ln_m = 2.0 * z * (1.0 + z2 * (0.3333333333 + z2 * (0.2000000000 + z2 * 0.1428571429)));
+    return (double)e + ln_m * 1.4426950408889634;
+}
+
+static double uhdr_exp2_val(double x) {
+    if (x < -40.0) return 0.0;
+    if (x >  40.0) x = 40.0;
+    int n = (int)x;
+    if ((double)n > x) n -= 1;
+    double f = x - (double)n;
+    double p = 1.0 + f * (0.69314718056 +
+               f * (0.24022650696 +
+               f * (0.05550410866 +
+               f * (0.00961812911 +
+               f * (0.00133335581 + f * 0.00015403530)))));
+    union { double d; uint64_t u; } scale;
+    scale.u = (uint64_t)(n + 1023) << 52;
+    return p * scale.d;
+}
+
+typedef struct uhdr_mem_sink {
+    uint8_t *buf;
+    size_t   len;
+    size_t   cap;
+    bool     overflow;
+} uhdr_mem_sink_t;
+
+static size_t uhdr_mem_sink_write(void *ctx, const void *data, size_t size) {
+    uhdr_mem_sink_t *s = (uhdr_mem_sink_t *)ctx;
+    if (!s || !s->buf || s->overflow || size > s->cap - s->len) {
+        if (s) s->overflow = true;
+        return 0u;
+    }
+    memcpy(s->buf + s->len, data, size);
+    s->len += size;
+    return size;
+}
+
+typedef struct uhdr_gm_state {
+    jpeg_stream_enc_t enc;
+    s9_io_t           mem_io;
+    uhdr_mem_sink_t   sink;
+    uint8_t          *strip;      /* 8 * gm_pw bytes */
+    uint32_t          gm_w;
+    uint32_t          gm_pw;
+    float             inv_headroom_255;
+    float             dark_gain;
+    int               dark_k;     /* 1 or 2 (underexposed -EV frame) */
+    bool              from_scratch;
+    float             srgb_lin[256];
+} uhdr_gm_state_t;
+
+static S9_JPEG_NOINLINE void jpeg_enc_write_gray_headers(jpeg_stream_enc_t *e,
+                                                         uint32_t width, uint32_t height,
+                                                         uint32_t headroom_milli) {
+    /* SOI */
+    enc_put_byte(e, 0xFFu);
+    enc_put_byte(e, 0xD8u);
+
+    /* Secondary APP1 XMP (hdrgm metadata) */
+    char xmp_body[512];
+    size_t xlen = uhdr_format_gainmap_xmp(xmp_body, sizeof(xmp_body), headroom_milli);
+    uint8_t app1_hdr[4] = {0xFFu, 0xE1u, 0u, 0u};
+    uhdr_wr_be16(app1_hdr + 2u, (uint16_t)(2u + UHDR_XMP_NS_LEN + xlen));
+    enc_put_raw(e, app1_hdr, 4u);
+    enc_put_raw(e, UHDR_XMP_NS, UHDR_XMP_NS_LEN);
+    enc_put_raw(e, xmp_body, xlen);
+
+    /* Secondary APP2 ISO/IEC 21496-1 Gain Map binary metadata */
+    uint8_t iso_app2[93];
+    uhdr_build_iso21496_gainmap_app2(iso_app2, headroom_milli);
+    enc_put_raw(e, iso_app2, sizeof(iso_app2));
+
+    /* DQT (1 luminance quantization table) */
+    uint8_t dqt_hdr[4] = {0xFFu, 0xDBu, 0x00u, 67u};
+    enc_put_raw(e, dqt_hdr, 4u);
+    enc_put_byte(e, 0x00u);
+    for (int k = 0; k < 64; ++k) enc_put_byte(e, (uint8_t)e->qt_zz[0][k]);
+
+    /* SOF0 (Baseline 8-bit 1-component grayscale) */
+    uint8_t sof[13] = {
+        0xFFu, 0xC0u, 0x00u, 11u, 8u,
+        (uint8_t)(height >> 8), (uint8_t)(height & 0xFFu),
+        (uint8_t)(width  >> 8), (uint8_t)(width  & 0xFFu),
+        1u,
+        1u, 0x11u, 0u
+    };
+    enc_put_raw(e, sof, sizeof(sof));
+
+    /* DHT (DC0 + AC0 luminance Huffman tables: 2 + 29 + 179 = 210 = 0x00D2) */
+    uint8_t dht_hdr[4] = {0xFFu, 0xC4u, 0x00u, 0xD2u};
+    enc_put_raw(e, dht_hdr, 4u);
+    enc_put_byte(e, 0x00u); enc_put_raw(e, k_bits_dc_lum, 16u); enc_put_raw(e, k_val_dc_lum, 12u);
+    enc_put_byte(e, 0x10u); enc_put_raw(e, k_bits_ac_lum, 16u); enc_put_raw(e, k_val_ac_lum, 162u);
+
+    /* SOS (1 component) */
+    uint8_t sos[10] = {
+        0xFFu, 0xDAu, 0x00u, 8u, 1u,
+        1u, 0x00u,
+        0u, 63u, 0u
+    };
+    enc_put_raw(e, sos, sizeof(sos));
+}
+
+static uhdr_gm_state_t *uhdr_gm_create(uint32_t primary_w, uint32_t primary_h,
+                                       int dark_k, double dark_ev, float headroom_override,
+                                       const s9_smp_exec_t *smp_opt, const s9_alloc_t *al) {
+    uint32_t mcu_cols = (primary_w + 15u) >> 4;
+    uint32_t mcu_rows = (primary_h + 7u)  >> 3;
+    uint32_t gm_w     = mcu_cols * 2u;
+    uint32_t gm_h     = mcu_rows;
+    uint32_t gm_pw    = (gm_w + 7u) & ~7u;
+    if (gm_w == 0u || gm_h == 0u) return NULL;
+
+    size_t st_sz    = (sizeof(uhdr_gm_state_t) + 63u) & ~(size_t)63u;
+    size_t strip_sz = (8u * (size_t)gm_pw + 63u) & ~(size_t)63u;
+
+    uhdr_gm_state_t *gm = NULL;
+    uint8_t *strip_mem = NULL;
+    uint8_t *out_mem   = NULL;
+    size_t   out_cap   = 0u;
+    bool     from_scr  = false;
+
+    /* Prefer unused upper band [512 KiB .. 640 KiB) of camera DRAM scratch -> 0 heap bytes! */
+    if (smp_opt && smp_opt->dram_scratch &&
+        smp_opt->dram_scratch_bytes >= UHDR_GM_SCRATCH_MIN &&
+        UHDR_GM_SCRATCH_OFF + st_sz + strip_sz + UHDR_GM_OUT_CAP_SCRATCH <= JPEG_DEC_SCRATCH_RBUF_OFF &&
+        UHDR_GM_SCRATCH_OFF + st_sz + strip_sz + UHDR_GM_OUT_CAP_SCRATCH <= smp_opt->dram_scratch_bytes - 32768u) {
+        uint8_t *base = smp_opt->dram_scratch + UHDR_GM_SCRATCH_OFF;
+        gm        = (uhdr_gm_state_t *)base;
+        strip_mem = base + st_sz;
+        out_mem   = base + st_sz + strip_sz;
+        out_cap   = UHDR_GM_OUT_CAP_SCRATCH;
+        from_scr  = true;
+    } else {
+        gm        = (uhdr_gm_state_t *)s9_malloc(al, sizeof(uhdr_gm_state_t));
+        strip_mem = (uint8_t *)s9_malloc(al, 8u * (size_t)gm_pw);
+        out_mem   = (uint8_t *)s9_malloc(al, UHDR_GM_OUT_CAP_HEAP);
+        out_cap   = UHDR_GM_OUT_CAP_HEAP;
+        if (!gm || !strip_mem || !out_mem) {
+            s9_free(al, gm);
+            s9_free(al, strip_mem);
+            s9_free(al, out_mem);
+            return NULL;
+        }
+    }
+
+    memset(gm, 0, sizeof(*gm));
+    gm->from_scratch = from_scr;
+    gm->strip  = strip_mem;
+    gm->gm_w   = gm_w;
+    gm->gm_pw  = gm_pw;
+    gm->dark_k = (dark_k == 2) ? 2 : 1;
+
+    if (dark_ev < 0.75) dark_ev = 0.75;
+    else if (dark_ev > 3.5) dark_ev = 3.5;
+    double h_ev = (headroom_override >= 0.5f) ? (double)headroom_override : dark_ev;
+    if (h_ev < 1.0) h_ev = 1.0;
+    else if (h_ev > 3.5) h_ev = 3.5;
+    uint32_t h_milli = (uint32_t)(h_ev * 1000.0 + 0.5);
+    gm->inv_headroom_255 = 255.0f / ((float)h_milli * 0.001f);
+    gm->dark_gain        = (float)uhdr_exp2_val(dark_ev);
+
+    /* Exact IEC 61966-2-1 sRGB EOTF LUT */
+    for (int v = 0; v < 256; ++v) {
+        double s = (double)v / 255.0;
+        if (s <= 0.04045) {
+            gm->srgb_lin[v] = (float)(s / 12.92);
+        } else {
+            gm->srgb_lin[v] = (float)uhdr_exp2_val(2.4 * uhdr_log2_pos((s + 0.055) / 1.055));
+        }
+    }
+
+    gm->sink.buf      = out_mem;
+    gm->sink.len      = 0u;
+    gm->sink.cap      = out_cap;
+    gm->sink.overflow = false;
+    memset(&gm->mem_io, 0, sizeof(gm->mem_io));
+    gm->mem_io.ctx   = &gm->sink;
+    gm->mem_io.write = uhdr_mem_sink_write;
+
+    gm->enc.io = &gm->mem_io;
+    jpeg_enc_init_tables(&gm->enc, 84u);
+    jpeg_enc_write_gray_headers(&gm->enc, gm_w, gm_h, h_milli);
+    return gm;
+}
+
+static void uhdr_gm_destroy(uhdr_gm_state_t *gm, const s9_alloc_t *al) {
+    if (!gm) return;
+    if (!gm->from_scratch) {
+        s9_free(al, gm->sink.buf);
+        s9_free(al, gm->strip);
+        s9_free(al, gm);
+    }
+}
+
+static inline void uhdr_gm_sample_mcu(uhdr_gm_state_t *gm,
+                                      uint32_t mr, uint32_t mc,
+                                      const yuv422_strip8_t s_arr[3],
+                                      const int32_t dxs[3],
+                                      uint32_t x_base, uint32_t w,
+                                      const uint8_t *out_y,
+                                      uint32_t motion_sum,
+                                      int32_t deghost_thr,
+                                      const uint8_t (*exp_luma)[64]) {
+    uint8_t *dst_row = gm->strip + (mr & 7u) * gm->gm_pw;
+    if (motion_sum >= 1020u) {
+        dst_row[mc * 2u]      = 0u;
+        dst_row[mc * 2u + 1u] = 0u;
+        return;
+    }
+
+    int dk = gm->dark_k;
+    int32_t dx0 = dxs[0], dxd = dxs[dk];
+    float base_mscale = (motion_sum == 0u) ? 1.0f : (1.0f - (float)motion_sum * (1.0f / 1020.0f));
+
+    for (uint32_t sub_b = 0u; sub_b < 2u; ++sub_b) {
+        uint32_t bx = sub_b * 8u;
+        uint32_t sum_sdr = 0u, sum_ref = 0u, sum_dk = 0u;
+        for (uint32_t r = 1u; r < 8u; r += 2u) {
+            const uint8_t *oy = out_y + r * 16u + bx;
+            const uint8_t *y0 = strip_y(&s_arr[0],  r);
+            const uint8_t *yd = strip_y(&s_arr[dk], r);
+            for (uint32_t c = 1u; c < 8u; c += 2u) {
+                int32_t sx0 = (int32_t)(x_base + bx + c) + dx0;
+                int32_t sxd = (int32_t)(x_base + bx + c) + dxd;
+                if (sx0 < 0) sx0 = 0; else if (sx0 >= (int32_t)w) sx0 = (int32_t)w - 1;
+                if (sxd < 0) sxd = 0; else if (sxd >= (int32_t)w) sxd = (int32_t)w - 1;
+                sum_sdr += oy[c];
+                sum_ref += y0[sx0];
+                sum_dk  += yd[sxd];
+            }
+        }
+        uint32_t y_sdr = (sum_sdr + 8u) >> 4;
+        uint32_t y_ref = (sum_ref + 8u) >> 4;
+        uint32_t y_dk  = (sum_dk  + 8u) >> 4;
+
+        float l_sdr = gm->srgb_lin[y_sdr];
+        float l_dk  = gm->srgb_lin[y_dk] * gm->dark_gain;
+
+        float mscale = base_mscale;
+        if (deghost_thr < 500 && exp_luma && y_ref >= 18u && y_ref <= 236u) {
+            uint8_t ey = exp_luma[dk - 1][y_ref >> 2];
+            if (ey >= 18u && ey <= 236u) {
+                int32_t dl = (int32_t)y_dk - (int32_t)ey;
+                if (dl < 0) dl = -dl;
+                if (dl > deghost_thr + 14) mscale = 0.0f;
+            }
+        }
+
+        /*
+         * Strict super-white highlight gate: only boost genuine light sources / speculars
+         * whose -EV recovered linear radiance `l_dk` exceeds SDR diffuse white (~0.85..1.0).
+         * Keeps shadows, midtones, and normal bright walls at GM = 0 so HDR displays / OLED ABL
+         * do not dim the rest of the scene and preserves monotonic highlight ordering.
+         */
+        float t = 0.0f;
+        if (y_ref > 196u && y_sdr > 156u && l_dk > 0.85f && mscale > 0.0f) {
+            float ur = (y_ref >= 248u) ? 1.0f : ((float)(y_ref - 196u) * (1.0f / 52.0f));
+            float us = (y_sdr >= 224u) ? 1.0f : ((float)(y_sdr - 156u) * (1.0f / 68.0f));
+            float tr = ur * ur * (3.0f - 2.0f * ur);
+            float ts = us * us * (3.0f - 2.0f * us);
+            t = tr * ts * mscale;
+        }
+
+        uint8_t gm_u8 = 0u;
+        if (t > 0.0f) {
+            float l_hdr = l_sdr + t * (l_dk - 0.85f);
+            if (l_hdr > l_sdr + 1e-4f) {
+                double ratio = ((double)l_hdr + 0.015625) / ((double)l_sdr + 0.015625);
+                float log2_g = (float)uhdr_log2_pos(ratio);
+                int32_t q = (int32_t)(log2_g * gm->inv_headroom_255 + 0.5f);
+                if (q > 255) q = 255;
+                if (q > 0) gm_u8 = (uint8_t)q;
+            }
+        }
+        dst_row[mc * 2u + sub_b] = gm_u8;
+    }
+}
+
+static void uhdr_gm_flush_row(uhdr_gm_state_t *gm, int32_t mr, int32_t mcu_rows) {
+    uint32_t r_in_band = (uint32_t)mr & 7u;
+    uint8_t *row = gm->strip + r_in_band * gm->gm_pw;
+    uint8_t last_px = row[gm->gm_w - 1u];
+    for (uint32_t x = gm->gm_w; x < gm->gm_pw; ++x) row[x] = last_px;
+
+    if (r_in_band == 7u || mr + 1 == mcu_rows) {
+        for (uint32_t r = r_in_band + 1u; r < 8u; ++r) {
+            memcpy(gm->strip + r * gm->gm_pw, row, gm->gm_pw);
+        }
+        for (uint32_t bx = 0u; bx < gm->gm_pw; bx += 8u) {
+            enc_block_8x8(&gm->enc, gm->strip + bx, gm->gm_pw, 0, 0);
+        }
+    }
+}
+
 static S9_JPEG_NOINLINE void fuse_and_encode_strip_row(uint8_t *const slot_buf[3],
                                                        const int32_t dxs[3],
                                                        uint32_t pw,
@@ -3144,10 +4599,13 @@ static S9_JPEG_NOINLINE void fuse_and_encode_strip_row(uint8_t *const slot_buf[3
                                                        uint32_t h,
                                                        uint32_t mcu_cols,
                                                        int32_t mr,
+                                                       int32_t mcu_rows,
                                                        int32_t deghost_thr,
+                                                       bool fast_fuse,
                                                        const coarse_mertens_field_t *coarse,
                                                        const mertens_luts_t *luts,
-                                                       jpeg_stream_enc_t *enc) {
+                                                       jpeg_stream_enc_t *enc,
+                                                       uhdr_gm_state_t *gm) {
     yuv422_strip8_t s_arr[3] = {
         { slot_buf[0], pw },
         { slot_buf[1], pw },
@@ -3156,12 +4614,13 @@ static S9_JPEG_NOINLINE void fuse_and_encode_strip_row(uint8_t *const slot_buf[3
     uint8_t *out_y  = enc->mcu_y;
     uint8_t *out_cb = enc->mcu_cb;
     uint8_t *out_cr = enc->mcu_cr;
+    const uint8_t (*exp_luma)[64] = (coarse && coarse->exp_luma_valid) ? coarse->exp_luma : NULL;
 
     uint32_t y_t = ((uint32_t)mr * 8u < h) ? ((uint32_t)mr * 8u) : (h - 1u);
     uint32_t y_b = ((uint32_t)mr * 8u + 8u < h) ? ((uint32_t)mr * 8u + 8u) : (h - 1u);
     uint32_t prev_gw_tr[3], prev_gw_br[3];
-    sample_coarse_weights(coarse, 0u, y_t, w, h, prev_gw_tr);
-    sample_coarse_weights(coarse, 0u, y_b, w, h, prev_gw_br);
+    uint32_t tr = sample_coarse_weights(coarse, 0u, y_t, w, h, prev_gw_tr);
+    uint32_t br = sample_coarse_weights(coarse, 0u, y_b, w, h, prev_gw_br);
 
     for (uint32_t mc = 0u; mc < mcu_cols; ++mc) {
         uint32_t x_base = mc * 16u;
@@ -3169,20 +4628,59 @@ static S9_JPEG_NOINLINE void fuse_and_encode_strip_row(uint8_t *const slot_buf[3
         uint32_t gw_bl[3] = { prev_gw_br[0], prev_gw_br[1], prev_gw_br[2] };
         uint32_t gw_tr[3], gw_br[3];
         uint32_t x_r = (x_base + 16u < w) ? (x_base + 16u) : (w - 1u);
-        sample_coarse_weights(coarse, x_r, y_t, w, h, gw_tr);
-        sample_coarse_weights(coarse, x_r, y_b, w, h, gw_br);
+        uint32_t tl = tr, bl = br;
+        tr = sample_coarse_weights(coarse, x_r, y_t, w, h, gw_tr);
+        br = sample_coarse_weights(coarse, x_r, y_b, w, h, gw_br);
         for (int k = 0; k < 3; ++k) {
             prev_gw_tr[k] = gw_tr[k];
             prev_gw_br[k] = gw_br[k];
         }
 
-        fuse_mcu_16x8(s_arr, dxs, x_base, w, gw_tl, gw_tr, gw_bl, gw_br,
-                      deghost_thr, luts, out_y, out_cb, out_cr);
+        /* Fully moving MCUs need neither Mertens weights nor an intermediate copy. */
+        if ((tl & tr & bl & br) == 255u && dxs[0] == 0) {
+            const uint8_t *y = strip_y(s_arr, 0) + x_base;
+            enc_block_8x8(enc, y, pw, 0, 0);
+            enc_block_8x8(enc, y + 8, pw, 0, 0);
+            enc_block_8x8(enc, strip_cb(s_arr, 0) + (x_base >> 1), pw >> 1, 1, 1);
+            enc_block_8x8(enc, strip_cr(s_arr, 0) + (x_base >> 1), pw >> 1, 2, 1);
+            if (gm) {
+                uint8_t *dst_row = gm->strip + ((uint32_t)mr & 7u) * gm->gm_pw;
+                dst_row[mc * 2u]      = 0u;
+                dst_row[mc * 2u + 1u] = 0u;
+            }
+            continue;
+        }
+        if (fast_fuse) {
+            fuse_mcu_16x8_fast(s_arr, dxs, x_base, w, gw_tl, gw_tr, gw_bl, gw_br,
+                               deghost_thr, exp_luma, out_y, out_cb, out_cr);
+        } else {
+            fuse_mcu_16x8(s_arr, dxs, x_base, w, gw_tl, gw_tr, gw_bl, gw_br,
+                          deghost_thr, exp_luma, luts, out_y, out_cb, out_cr);
+        }
+        if ((tl | tr | bl | br) && dxs[0] == 0) {
+            for (unsigned r = 0; r < 8; ++r) {
+                unsigned fy = 2 * r + 1;
+                int left = (int)(tl * (16 - fy) + bl * fy + 1) >> 1;
+                int right = (int)(tr * (16 - fy) + br * fy + 1) >> 1;
+                blend_anchor_row(out_y + r * 16, strip_y(s_arr, r) + x_base, 16, left, right);
+                blend_anchor_row(out_cb + r * 8, strip_cb(s_arr, r) + (x_base >> 1), 8, left, right);
+                blend_anchor_row(out_cr + r * 8, strip_cr(s_arr, r) + (x_base >> 1), 8, left, right);
+            }
+        }
+
+        if (gm) {
+            uhdr_gm_sample_mcu(gm, (uint32_t)mr, mc, s_arr, dxs, x_base, w, out_y,
+                               tl + tr + bl + br, deghost_thr, exp_luma);
+        }
 
         enc_block_8x8(enc, out_y,      16u, 0, 0);
         enc_block_8x8(enc, out_y + 8u, 16u, 0, 0);
         enc_block_8x8(enc, out_cb,      8u, 1, 1);
         enc_block_8x8(enc, out_cr,      8u, 2, 1);
+    }
+
+    if (gm) {
+        uhdr_gm_flush_row(gm, mr, mcu_rows);
     }
 }
 
@@ -3191,9 +4689,11 @@ typedef struct jpeg_smp_pipe_ctx {
     int32_t  dxs[3];
     uint32_t pw, w, h, mcu_cols;
     int32_t  mcu_rows, deghost_thr;
+    bool     fast_fuse;
     const coarse_mertens_field_t *coarse;
     const mertens_luts_t *luts;
     jpeg_stream_enc_t *enc;
+    uhdr_gm_state_t   *gm;
     volatile int32_t produced_mr;
     volatile int32_t stop_at_mr;
     volatile int32_t consumed_mr;
@@ -3210,7 +4710,8 @@ static void jpeg_smp_consumer_worker(void *vctx) {
             s9_jpg_cpu_relax();
         }
         fuse_and_encode_strip_row(p->pp_buf[mr & 1], p->dxs, p->pw, p->w, p->h,
-                                  p->mcu_cols, mr, p->deghost_thr, p->coarse, p->luts, p->enc);
+                                  p->mcu_cols, mr, p->mcu_rows, p->deghost_thr, p->fast_fuse,
+                                  p->coarse, p->luts, p->enc, p->gm);
         s9_jpg_store_rel(&p->consumed_mr, mr);
     }
 }
@@ -3226,12 +4727,14 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
                                bool write_soi,
                                uint8_t quality,
                                float deghost_strength,
+                               bool fast_fuse,
                                const s9_align_offset_t shifts[3],
                                const coarse_mertens_field_t *coarse,
                                const mertens_luts_t *luts,
                                const s9_smp_exec_t *smp_opt,
                                s9_jpeg_progress_fn progress_cb,
                                void *progress_ctx,
+                               uhdr_gm_state_t *gm,
                                const s9_alloc_t *alloc,
                                uint32_t *out_w,
                                uint32_t *out_h,
@@ -3250,7 +4753,13 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
         if (rc != S9_OK) break;
         streams[k].dx = shifts[k].dx;
         streams[k].dy = shifts[k].dy;
-        streams[k].loaded_mcu = -1;
+        streams[k].dec.fast_chroma_dc = (fast_fuse && k != 0);
+        if (smp_opt != NULL && smp_opt->dram_scratch != NULL &&
+            smp_opt->dram_scratch_bytes >= JPEG_DEC_SCRATCH_RBUF_OFF + 3u * JPEG_DEC_SCRATCH_RBUF_SZ) {
+            jpeg_dec_set_rbuf(&streams[k].dec,
+                              smp_opt->dram_scratch + JPEG_DEC_SCRATCH_RBUF_OFF + (size_t)k * JPEG_DEC_SCRATCH_RBUF_SZ,
+                              JPEG_DEC_SCRATCH_RBUF_SZ);
+        }
     }
     if (rc == S9_OK && (streams[0].dec.width != streams[1].dec.width ||
                         streams[0].dec.width != streams[2].dec.width ||
@@ -3270,52 +4779,9 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
     size_t strip_bytes = 16u * (size_t)pw;
 
     /*
-     * Memory budget check (at W = 6016, pw = 6016, strip_bytes = 96,256 B):
-     *   - Frame 0 (dy == 0 always): hold_buf[0] IS aligned_strip[0] (96.2 KB)!
-     *   - Frame 1: hold_buf[1] (96.2 KB) + aligned_strip[1] (96.2 KB)
-     *   - Frame 2: hold_buf[2] (96.2 KB) + aligned_strip[2] (96.2 KB) — wait:
-     *     even tighter: reuse `out_strip` as `tmp_next` BEFORE fusing, so total
-     *     strip buffers = 5 * 96.2 KB? Wait: 5 * 96.2 KB + 35 KB = 516 KB (> 499 KB at W=6016)!
-     *   HOW DO WE CUT IT FROM 5 STRIPS TO **3.8 STRIPS (~365 KB at W=6016)**?!
-     *   Frame 1 & Frame 2 only need a `7-row` carry (`7 * 2 * pw` = 84 KB) OR
-     *   round `dy` only? NO — keep exact 1-pixel `dy`: in `fetch_aligned_strip8`,
-     *   `hold_buf[k]` ONLY needs to save the bottom `8 - rem_y` (`<= 7`) rows? No,
-     *   it saves `c1` (the newly decoded 8-row MCU) in `hold_buf[k]`, AND `aligned`
-     *   can be assembled IN-PLACE inside `aligned_strip[k]` by copying bottom rows
-     *   of `hold_buf[k]` into `aligned_strip[k]` top rows FIRST, decoding `c1`
-     *   directly into `hold_buf[k]`, and copying top `rem_y` rows of `hold_buf[k]`
-     *   into `aligned_strip[k]` bottom rows!! ZERO `tmp_next` NEEDED!
-     *   AND `out_strip` ONLY needs 1 single `16x8` MCU (256 bytes on stack!) because
-     *   we encode `16x8` MCUs left-to-right across `x = 0 .. pw - 16`!!
-     *   TOTAL STRIPS AT W = 6016:
-     *     hold_buf[0] (= aligned[0]): 1 strip (96.2 KB)
-     *     hold_buf[1] + aligned[1]  : 2 strips (192.5 KB)
-     *     hold_buf[2] + aligned[2]  : 2 strips -> wait: if rem_y == 0 (even 8px), 1 strip!
-     *     Even better: store ONLY the unread `(8 - rem_y)` rows in `carry[k]`? Wait:
-     *     if `rem_y in 1..7`, `c1` is ALSO `c0` of the NEXT output row `out_mcu_row + 1`,
-     *     and in `out_mcu_row + 1` we ONLY read rows `[rem_y .. 7]` of `c1`! We NEVER read
-     *     rows `[0 .. rem_y - 1]` of `c1` again!!
-     *   BINGO!! READ THAT AGAIN!!
-     *   For constant `dy`, `rem_y` NEVER CHANGES across the entire image!!
-     *   So from `c1`, the current output strip consumes rows `[0 .. rem_y - 1]`, and the
-     *   NEXT output strip ONLY EVER consumes rows `[rem_y .. 7]`!!
-     *   Therefore `aligned[k]` ITSELF (`8` rows) holds the current 8 aligned rows while
-     *   a SINGLE shared `tmp_mcu` (`1` strip = `96.2 KB`) decodes `c1`, copies
-     *   `[0 .. rem_y - 1]` to `aligned[k]` bottom, and saves `[rem_y .. 7]` into a tiny
-     *   carry buffer — OR `tmp_mcu` (`96.2 KB`) + `aligned[0..2]` (`3 * 96.2 KB`)!
-     *   Wait: `3 aligned + 2 carry(7 rows)` vs `1 tmp + 3 aligned`:
-     *   Let's check: with `rem_y` constant, before fusing strip `m`, `carry[k]` holds the
-     *   `(8 - rem_y)` rows from `c0` (`<= 7` rows!). Wait: if `rem_y == 1`, `8 - rem_y == 7` rows.
-     *   Instead, if we decode `16x8` MCU-by-MCU? No! Even simpler: what is `s9_freestanding_heap_capacity()`?
-     *   Let's check: `aligned[0]` = `96 KB`, `aligned[1]` = `96 KB`, `aligned[2]` = `96 KB`,
-     *   and if we store ONLY `Y` at full res + `Cb,Cr` at 4:2:0 (`1.5` bytes/px instead of `2.0` bytes/px)
-     *   OR keep 4:2:2 with `carry`! Wait: `aligned[0]` (`96 KB`) + `aligned[1]` (`96 KB`) + `aligned[2]` (`96 KB`)
-     *   = `288 KB`! How big is `streams` + `enc`? `3 * 6.5 KB + 10.5 KB = 30 KB`!
-     *   `288 KB + 30 KB = 318 KB`! That leaves **`181 KB`** of free heap inside `499 KB`!!
-     *   Wait: `2` carry buffers of `7` rows (`2 * 7 * 2 * 6016` = `168 KB`): `318 + 168 = 486 KB` (`< 499 KB`),
-     *   OR if we decode `c1` MCU-by-MCU (`16x8` = **256 bytes on stack**!) into `aligned[k]` + overwrite `carry[k]`
-     *   AND only allocate `carry[k]` for the exact `(8 - rem_y)` rows needed (and `0` bytes when `rem_y == 0`,
-     *   or snap `dy` to even `2px` -> max `6` rows = `72 KB` each -> `318 + 144 = 462 KB`, **37 KB below 499 KB**!!)!
+     * Memory budget (W = 6016, strip_bytes = 96.2 KiB): 3 aligned 8-row strips (288 KiB) +
+     * per-frame carry buffers for even-snapped dy (<= 6 rows = 72 KiB each, offloaded to
+     * DRAM scratch [0..512 KiB) when available). Output is encoded MCU-by-MCU on stack.
      */
     uint8_t *aligned_buf[3] = {NULL, NULL, NULL};
     uint8_t *carry_buf[3]   = {NULL, NULL, NULL};
@@ -3323,6 +4789,10 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
     int32_t  rem_ys[3]      = {0, 0, 0};
     int32_t  loaded_mcu[3]  = {-1, -1, -1};
     size_t   scratch_carry_off = (3u * strip_bytes + 63u) & ~(size_t)63u;
+    size_t   scratch_carry_lim = (smp_opt && smp_opt->dram_scratch) ? smp_opt->dram_scratch_bytes : 0u;
+    if (scratch_carry_lim > UHDR_GM_SCRATCH_OFF) {
+        scratch_carry_lim = UHDR_GM_SCRATCH_OFF;
+    }
 
     for (int k = 0; k < 3; ++k) {
         /* Snap dx & dy to even pixels (aligns 4:2:2 chroma pairs & bounds carry <= 6 rows!) */
@@ -3339,7 +4809,7 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
             size_t carry_rows  = (size_t)(8 - rem_ys[k]);
             size_t carry_bytes = carry_rows * 2u * (size_t)pw;
             if (smp_opt != NULL && smp_opt->dram_scratch != NULL &&
-                scratch_carry_off + carry_bytes <= smp_opt->dram_scratch_bytes) {
+                scratch_carry_off + carry_bytes <= scratch_carry_lim) {
                 carry_buf[k] = smp_opt->dram_scratch + scratch_carry_off;
                 carry_from_scratch[k] = true;
                 scratch_carry_off += (carry_bytes + 63u) & ~(size_t)63u;
@@ -3350,7 +4820,6 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
         }
     }
 
-    /* Small 1-row weight smoothing workspace (3 * pw * 2 bytes = 36 KiB at W=6016 -> wait: use 32-px sliding window on stack = 0 heap!) */
     if (rc != S9_OK) {
         for (int k = 0; k < 3; ++k) {
             s9_free(alloc, aligned_buf[k]);
@@ -3384,7 +4853,7 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
                     smp_opt->await_or_cancel != NULL && smp_opt->join_claimed != NULL &&
                     mcu_rows >= 4);
     if (can_smp) {
-        if (smp_opt->dram_scratch != NULL && smp_opt->dram_scratch_bytes >= 3u * strip_bytes) {
+        if (smp_opt->dram_scratch != NULL && 3u * strip_bytes <= scratch_carry_lim) {
             pp1_buf[0] = smp_opt->dram_scratch;
             pp1_buf[1] = smp_opt->dram_scratch + strip_bytes;
             pp1_buf[2] = smp_opt->dram_scratch + 2u * strip_bytes;
@@ -3414,14 +4883,15 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
             }
             pipe->pw = pw; pipe->w = w; pipe->h = h; pipe->mcu_cols = mcu_cols;
             pipe->mcu_rows = mcu_rows; pipe->deghost_thr = deghost_thr;
-            pipe->coarse = coarse; pipe->luts = luts; pipe->enc = enc;
+            pipe->fast_fuse = fast_fuse;
+            pipe->coarse = coarse; pipe->luts = luts; pipe->enc = enc; pipe->gm = gm;
             pipe->produced_mr = -1;
             pipe->stop_at_mr  = -1;
             pipe->consumed_mr = -1;
 
             /* Decode mr = 0 into slot 0 BEFORE spawning so Core 1 has immediate work on wakeup! */
             rc = decode_aligned_strip_row(streams, rem_ys, loaded_mcu, carry_buf,
-                                          pipe->pp_buf[0], NULL, pw, mcu_rows, 0);
+                                          pipe->pp_buf[0], NULL, pw, mcu_rows, 0, coarse);
             if (rc == S9_OK) {
                 s9_jpg_store_rel(&pipe->produced_mr, 0);
                 if (smp_opt->spawn_helper(smp_opt->exec_ctx, jpeg_smp_consumer_worker, pipe) == 0 &&
@@ -3430,12 +4900,13 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
                     ran_dual_core = true;
                     workers_used = 2u;
                     for (int32_t mr = 1; mr < mcu_rows; ++mr) {
-                        while (mr - s9_jpg_load_acq(&pipe->consumed_mr) >= 2) {
+                        /* Only mr-2 shares this slot. Let mr-1 encode while we decode mr. */
+                        while (s9_jpg_load_acq(&pipe->consumed_mr) < mr - 2) {
                             s9_jpg_cpu_relax();
                         }
                         rc = decode_aligned_strip_row(streams, rem_ys, loaded_mcu, carry_buf,
                                                       pipe->pp_buf[mr & 1], pipe->pp_buf[(mr - 1) & 1],
-                                                      pw, mcu_rows, mr);
+                                                      pw, mcu_rows, mr, coarse);
                         if (rc != S9_OK) {
                             s9_jpg_store_rel(&pipe->stop_at_mr, mr);
                             break;
@@ -3450,18 +4921,18 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
                     smp_opt->join_claimed(smp_opt->exec_ctx);
                 } else {
                     /* Helper unclaimed & atomically cancelled -> finish mr=0..mcu_rows-1 on Core 0 */
-                    fuse_and_encode_strip_row(aligned_buf, dxs, pw, w, h, mcu_cols, 0,
-                                              deghost_thr, coarse, luts, enc);
+                    fuse_and_encode_strip_row(aligned_buf, dxs, pw, w, h, mcu_cols, 0, mcu_rows,
+                                              deghost_thr, fast_fuse, coarse, luts, enc, gm);
                     if (progress_cb) {
                         uint32_t done_rows = (8u > h) ? h : 8u;
                         progress_cb(progress_ctx, done_rows, h);
                     }
                     for (int32_t mr = 1; mr < mcu_rows; ++mr) {
                         rc = decode_aligned_strip_row(streams, rem_ys, loaded_mcu, carry_buf,
-                                                      aligned_buf, aligned_buf, pw, mcu_rows, mr);
+                                                      aligned_buf, aligned_buf, pw, mcu_rows, mr, coarse);
                         if (rc != S9_OK) break;
-                        fuse_and_encode_strip_row(aligned_buf, dxs, pw, w, h, mcu_cols, mr,
-                                                  deghost_thr, coarse, luts, enc);
+                        fuse_and_encode_strip_row(aligned_buf, dxs, pw, w, h, mcu_cols, mr, mcu_rows,
+                                                  deghost_thr, fast_fuse, coarse, luts, enc, gm);
                         if (progress_cb && ((mr & 15) == 0 || mr + 1 == mcu_rows)) {
                             uint32_t done_rows = (uint32_t)(mr + 1) * 8u;
                             if (done_rows > h) done_rows = h;
@@ -3478,10 +4949,10 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
     if (!ran_dual_core && rc == S9_OK) {
         for (int32_t mr = 0; mr < mcu_rows; ++mr) {
             rc = decode_aligned_strip_row(streams, rem_ys, loaded_mcu, carry_buf,
-                                          aligned_buf, aligned_buf, pw, mcu_rows, mr);
+                                          aligned_buf, aligned_buf, pw, mcu_rows, mr, coarse);
             if (rc != S9_OK) break;
-            fuse_and_encode_strip_row(aligned_buf, dxs, pw, w, h, mcu_cols, mr,
-                                      deghost_thr, coarse, luts, enc);
+            fuse_and_encode_strip_row(aligned_buf, dxs, pw, w, h, mcu_cols, mr, mcu_rows,
+                                      deghost_thr, fast_fuse, coarse, luts, enc, gm);
             if (progress_cb && ((mr & 15) == 0 || mr + 1 == mcu_rows)) {
                 uint32_t done_rows = (uint32_t)(mr + 1) * 8u;
                 if (done_rows > h) done_rows = h;
@@ -3511,6 +4982,325 @@ static int fuse_jpeg_substream(s9_io_t in_io[3],
 
 /* ---------------- Top-Level Panasonic S9 Multi-Picture LUT-JPEG Fuser ---------------- */
 
+typedef struct uhdr_hdr_locs {
+    uint32_t xmp_body_off;
+    uint32_t xmp_body_cap;
+    char     xmp_about[48];
+    bool     mpf_preserved;
+    bool     mpf_le;
+    uint32_t mpf_tiff_off;
+    uint32_t e0_sz_off;
+    uint32_t e1_sz_off;
+    uint32_t e1_off_off;
+    uint32_t e2_sz_off;
+    uint32_t e2_off_off;
+} uhdr_hdr_locs_t;
+
+static int uhdr_emit_primary_xmp(s9_io_t *out_jpg,
+                                 const s9_alloc_t *al,
+                                 uint32_t *io_out_pos,
+                                 uhdr_hdr_locs_t *locs) {
+    uint8_t *xmp_body = (uint8_t *)s9_malloc(al, UHDR_PRIMARY_XMP_CAP);
+    if (!xmp_body) return S9_ERR_OOM;
+    uhdr_format_primary_xmp((char *)xmp_body, UHDR_PRIMARY_XMP_CAP, locs->xmp_about, 0u, 0u);
+    uint8_t xmp_hdr[33];
+    xmp_hdr[0] = 0xFFu; xmp_hdr[1] = 0xE1u;
+    uhdr_wr_be16(xmp_hdr + 2u, (uint16_t)(2u + 29u + UHDR_PRIMARY_XMP_CAP));
+    memcpy(xmp_hdr + 4u, "http://ns.adobe.com/xap/1.0/", 29u);
+    locs->xmp_body_off = *io_out_pos + 33u;
+    locs->xmp_body_cap = UHDR_PRIMARY_XMP_CAP;
+    int rc = S9_OK;
+    if (out_jpg->write(out_jpg->ctx, xmp_hdr, 33u) != 33u ||
+        out_jpg->write(out_jpg->ctx, xmp_body, UHDR_PRIMARY_XMP_CAP) != UHDR_PRIMARY_XMP_CAP) {
+        rc = S9_ERR_IO;
+    } else {
+        *io_out_pos += 33u + UHDR_PRIMARY_XMP_CAP;
+    }
+    s9_free(al, xmp_body);
+    return rc;
+}
+
+static S9_JPEG_NOINLINE int uhdr_write_primary_prefix(s9_io_t *in0,
+                                                      const s9_jpeg_exif_t *ex0,
+                                                      const uint8_t *fused_thumb_jpg,
+                                                      size_t fused_thumb_len,
+                                                      bool has_mpf2,
+                                                      s9_io_t *out_jpg,
+                                                      const s9_alloc_t *al,
+                                                      uint32_t *out_thumb_bytes,
+                                                      uhdr_hdr_locs_t *locs) {
+    memset(locs, 0, sizeof(*locs));
+    uint32_t attr0 = 0x00030000u; /* Baseline MP Primary Image */
+    uint32_t attr1 = 0x00010002u; /* Large Thumbnail (Full HD) */
+    uint32_t out_pos = 0u;
+    int rc = S9_OK;
+    /*
+     * Hardware-verified (DC-S9 FW 0210, single-variable test on P1023251.JPG):
+     * Changing APP2 MPF NumberOfImages from 2 -> 3 ALONE (with identical file size,
+     * 512B-aligned MPF2, and NO primary APP2 ISO 21496-1) deadlocks the in-camera
+     * Lumix Lab Wi-Fi/PTP preview daemon in RAM until the file is deleted AND the
+     * battery is pulled. Therefore, when the anchor carries a native Panasonic 2-entry
+     * APP2 MPF (has_mpf2), preserve it verbatim (updating only E0/E1 sizes & offset),
+     * omit primary APP2 ISO 21496-1, emit GContainer XMP in-place, and keep the full
+     * Gain Map JPEG (with APP1 hdrgm XMP + APP2 ISO 21496-1) at EOF.
+     */
+    const bool keep_native_mpf = (has_mpf2 && ex0->has_mpf);
+    bool xmp_emitted = false;
+
+    uint8_t soi[2] = {0xFFu, 0xD8u};
+    if (out_jpg->write(out_jpg->ctx, soi, 2u) != 2u) return S9_ERR_IO;
+    out_pos = 2u;
+
+    if (ex0->prefix_end_off > 2u && ex0->prefix_end_off <= 65536u) {
+        uint8_t *hdr_buf = (uint8_t *)s9_malloc(al, ex0->prefix_end_off);
+        if (!hdr_buf) return S9_ERR_OOM;
+        if (in0->seek(in0->ctx, 0, S9_SEEK_SET) != 0 ||
+            in0->read(in0->ctx, hdr_buf, ex0->prefix_end_off) != ex0->prefix_end_off) {
+            rc = S9_ERR_IO;
+        } else {
+            if (ex0->has_mpf && ex0->mpf_entry0_size_off >= 4u &&
+                ex0->mpf_entry0_size_off <= ex0->prefix_end_off) {
+                attr0 = rd_tiff32(hdr_buf + ex0->mpf_entry0_size_off - 4u, ex0->mpf_little_endian);
+            }
+            if (ex0->has_mpf && ex0->mpf_entry1_size_off >= 4u &&
+                ex0->mpf_entry1_size_off <= ex0->prefix_end_off) {
+                attr1 = rd_tiff32(hdr_buf + ex0->mpf_entry1_size_off - 4u, ex0->mpf_little_endian);
+            }
+            if (fused_thumb_jpg && fused_thumb_len > 0u &&
+                ex0->ifd1_thumb_off + fused_thumb_len <= ex0->prefix_end_off &&
+                ex0->ifd1_len_field_off + 4u <= ex0->prefix_end_off) {
+                bool le_exif = (hdr_buf[12] == 'I');
+                memset(hdr_buf + ex0->ifd1_thumb_off, 0,
+                       (ex0->ifd1_thumb_off + ex0->ifd1_thumb_cap <= ex0->prefix_end_off)
+                           ? ex0->ifd1_thumb_cap : fused_thumb_len);
+                memcpy(hdr_buf + ex0->ifd1_thumb_off, fused_thumb_jpg, fused_thumb_len);
+                wr_tiff32(hdr_buf + ex0->ifd1_len_field_off, (uint32_t)fused_thumb_len, le_exif);
+                if (out_thumb_bytes) *out_thumb_bytes = (uint32_t)fused_thumb_len;
+            }
+            uint32_t pos = 2u;
+            while (rc == S9_OK && pos + 4u <= ex0->prefix_end_off && hdr_buf[pos] == 0xFFu) {
+                uint8_t marker = hdr_buf[pos + 1u];
+                uint16_t sl = rd_be16(hdr_buf + pos + 2u);
+                if (sl < 2u || pos + 2u + (uint32_t)sl > ex0->prefix_end_off) break;
+                uint32_t total = 2u + (uint32_t)sl;
+                bool skip = false;
+                bool is_mpf = false;
+                if (marker == 0xE1u && sl >= 31u &&
+                    memcmp(hdr_buf + pos + 4u, "http://ns.adobe.com/xap/1.0/", 29u) == 0) {
+                    uhdr_extract_xmp_about(hdr_buf + pos + 33u, total - 33u, locs->xmp_about);
+                    if (keep_native_mpf && !xmp_emitted) {
+                        rc = uhdr_emit_primary_xmp(out_jpg, al, &out_pos, locs);
+                        xmp_emitted = true;
+                    }
+                    skip = true;
+                } else if (marker == 0xE2u && sl >= 6u &&
+                           memcmp(hdr_buf + pos + 4u, "MPF\0", 4u) == 0) {
+                    if (keep_native_mpf && !locs->mpf_preserved &&
+                        ex0->mpf_tiff_off >= pos && ex0->mpf_tiff_off < pos + total &&
+                        ex0->mpf_entry0_size_off >= pos && ex0->mpf_entry0_size_off + 4u <= pos + total &&
+                        ex0->mpf_entry1_size_off >= pos && ex0->mpf_entry1_size_off + 4u <= pos + total &&
+                        ex0->mpf_entry1_off_off >= pos && ex0->mpf_entry1_off_off + 4u <= pos + total) {
+                        is_mpf = true;
+                    } else {
+                        skip = true;
+                    }
+                } else if (marker == 0xE2u && sl >= 30u &&
+                           memcmp(hdr_buf + pos + 4u, "urn:iso:std:iso:ts:21496:-1", 28u) == 0) {
+                    skip = true;
+                }
+                if (rc == S9_OK && is_mpf) {
+                    if (!xmp_emitted) {
+                        rc = uhdr_emit_primary_xmp(out_jpg, al, &out_pos, locs);
+                        xmp_emitted = true;
+                    }
+                    if (rc == S9_OK) {
+                        locs->mpf_preserved = true;
+                        locs->mpf_le        = ex0->mpf_little_endian;
+                        locs->mpf_tiff_off  = out_pos + (ex0->mpf_tiff_off        - pos);
+                        locs->e0_sz_off     = out_pos + (ex0->mpf_entry0_size_off - pos);
+                        locs->e1_sz_off     = out_pos + (ex0->mpf_entry1_size_off - pos);
+                        locs->e1_off_off    = out_pos + (ex0->mpf_entry1_off_off  - pos);
+                        if (out_jpg->write(out_jpg->ctx, hdr_buf + pos, total) != total) {
+                            rc = S9_ERR_IO;
+                        } else {
+                            out_pos += total;
+                        }
+                    }
+                } else if (rc == S9_OK && !skip) {
+                    if (out_jpg->write(out_jpg->ctx, hdr_buf + pos, total) != total) {
+                        rc = S9_ERR_IO;
+                    } else {
+                        out_pos += total;
+                    }
+                }
+                pos += total;
+            }
+        }
+        s9_free(al, hdr_buf);
+        if (rc != S9_OK) return rc;
+    } else if (ex0->prefix_end_off > 65536u) {
+        /* Large >64 KiB APPn prefix: stream segment-by-segment, filtering existing XMP/MPF/ISO21496 */
+        uint8_t *cbuf = (uint8_t *)s9_malloc(al, 8192u);
+        if (!cbuf) return S9_ERR_OOM;
+        uint32_t pos = 2u;
+        while (rc == S9_OK && pos + 4u <= ex0->prefix_end_off) {
+            uint8_t mh[4];
+            if (in0->seek(in0->ctx, (int64_t)pos, S9_SEEK_SET) != 0 ||
+                in0->read(in0->ctx, mh, 4u) != 4u || mh[0] != 0xFFu) {
+                rc = S9_ERR_IO;
+                break;
+            }
+            uint8_t marker = mh[1];
+            uint16_t sl = rd_be16(mh + 2u);
+            if (sl < 2u || pos + 2u + (uint32_t)sl > ex0->prefix_end_off) break;
+            uint32_t payload_len = (uint32_t)sl - 2u;
+            uint32_t total = 2u + (uint32_t)sl;
+            uint32_t peek_n = (payload_len < 32u) ? payload_len : 32u;
+            uint8_t peek[32];
+            if (peek_n > 0u && in0->read(in0->ctx, peek, peek_n) != peek_n) {
+                rc = S9_ERR_IO;
+                break;
+            }
+            bool skip = false;
+            bool is_mpf = false;
+            if (marker == 0xE1u && peek_n >= 29u &&
+                memcmp(peek, "http://ns.adobe.com/xap/1.0/", 29u) == 0) {
+                uint32_t xrem = payload_len - peek_n;
+                uint32_t xtake = (xrem > 512u) ? 512u : xrem;
+                if (xtake > 0u && in0->read(in0->ctx, cbuf, xtake) == xtake) {
+                    uhdr_extract_xmp_about(cbuf, xtake, locs->xmp_about);
+                }
+                if (keep_native_mpf && !xmp_emitted) {
+                    rc = uhdr_emit_primary_xmp(out_jpg, al, &out_pos, locs);
+                    xmp_emitted = true;
+                }
+                skip = true;
+            } else if (marker == 0xE2u && peek_n >= 4u &&
+                       memcmp(peek, "MPF\0", 4u) == 0) {
+                if (keep_native_mpf && !locs->mpf_preserved &&
+                    ex0->mpf_tiff_off >= pos && ex0->mpf_tiff_off < pos + total &&
+                    ex0->mpf_entry0_size_off >= pos && ex0->mpf_entry0_size_off + 4u <= pos + total &&
+                    ex0->mpf_entry1_size_off >= pos && ex0->mpf_entry1_size_off + 4u <= pos + total &&
+                    ex0->mpf_entry1_off_off >= pos && ex0->mpf_entry1_off_off + 4u <= pos + total) {
+                    is_mpf = true;
+                } else {
+                    skip = true;
+                }
+            } else if (marker == 0xE2u && peek_n >= 28u &&
+                       memcmp(peek, "urn:iso:std:iso:ts:21496:-1", 28u) == 0) {
+                skip = true;
+            }
+            if (rc == S9_OK && is_mpf) {
+                if (!xmp_emitted) {
+                    rc = uhdr_emit_primary_xmp(out_jpg, al, &out_pos, locs);
+                    xmp_emitted = true;
+                }
+                if (rc == S9_OK) {
+                    locs->mpf_preserved = true;
+                    locs->mpf_le        = ex0->mpf_little_endian;
+                    locs->mpf_tiff_off  = out_pos + (ex0->mpf_tiff_off        - pos);
+                    locs->e0_sz_off     = out_pos + (ex0->mpf_entry0_size_off - pos);
+                    locs->e1_sz_off     = out_pos + (ex0->mpf_entry1_size_off - pos);
+                    locs->e1_off_off    = out_pos + (ex0->mpf_entry1_off_off  - pos);
+                }
+            }
+            if (rc == S9_OK && !skip) {
+                if (out_jpg->write(out_jpg->ctx, mh, 4u) != 4u ||
+                    (peek_n > 0u && out_jpg->write(out_jpg->ctx, peek, peek_n) != peek_n)) {
+                    rc = S9_ERR_IO;
+                    break;
+                }
+                uint32_t rem = payload_len - peek_n;
+                while (rc == S9_OK && rem > 0u) {
+                    uint32_t chunk = (rem > 8192u) ? 8192u : rem;
+                    if (in0->read(in0->ctx, cbuf, chunk) != chunk ||
+                        out_jpg->write(out_jpg->ctx, cbuf, chunk) != chunk) {
+                        rc = S9_ERR_IO;
+                    }
+                    rem -= chunk;
+                }
+                if (rc == S9_OK) out_pos += total;
+            }
+            pos += total;
+        }
+        s9_free(al, cbuf);
+        if (rc != S9_OK) return rc;
+    }
+
+    /* 1) Primary APP1 XMP (GContainer + hdrgm) if not already emitted in-place */
+    if (!xmp_emitted) {
+        rc = uhdr_emit_primary_xmp(out_jpg, al, &out_pos, locs);
+        if (rc != S9_OK) return rc;
+    }
+
+    /* 2) Synthesize 2-entry APP2 MPF + ISO 21496-1 only when no native Panasonic MPF2 is present */
+    if (!locs->mpf_preserved) {
+        uint8_t mpf_app2[112];
+        uint32_t mpf_len = uhdr_build_mpf_app2(mpf_app2, 2u,
+                                               attr0,
+                                               has_mpf2 ? attr1 : 0x00000000u,
+                                               0x00000000u);
+        locs->mpf_le       = true;
+        locs->mpf_tiff_off = out_pos + 8u;
+        locs->e0_sz_off    = out_pos + 62u;
+        locs->e1_sz_off    = out_pos + 78u;
+        locs->e1_off_off   = out_pos + 82u;
+        if (out_jpg->write(out_jpg->ctx, mpf_app2, mpf_len) != mpf_len) return S9_ERR_IO;
+        out_pos += mpf_len;
+
+        if (!has_mpf2) {
+            uint8_t iso_app2[36];
+            uhdr_build_iso21496_primary_app2(iso_app2);
+            if (out_jpg->write(out_jpg->ctx, iso_app2, 36u) != 36u) return S9_ERR_IO;
+        }
+    }
+    return S9_OK;
+}
+
+static S9_JPEG_NOINLINE void jpeg_patch_seekable_output(s9_io_t *out_jpg,
+                                                        const s9_jpeg_mpf_patch_t *patch,
+                                                        const s9_alloc_t *al) {
+    if (!out_jpg || !out_jpg->seek || !out_jpg->tell || !patch || !patch->valid) return;
+    int64_t end_save = out_jpg->tell(out_jpg->ctx);
+    uint8_t b4[4];
+    wr_tiff32(b4, patch->entry0_size_val, patch->little_endian);
+    if (out_jpg->seek(out_jpg->ctx, patch->entry0_size_off, S9_SEEK_SET) == 0) {
+        (void)out_jpg->write(out_jpg->ctx, b4, 4u);
+    }
+    wr_tiff32(b4, patch->entry1_size_val, patch->little_endian);
+    if (out_jpg->seek(out_jpg->ctx, patch->entry1_size_off, S9_SEEK_SET) == 0) {
+        (void)out_jpg->write(out_jpg->ctx, b4, 4u);
+    }
+    wr_tiff32(b4, patch->entry1_off_val, patch->little_endian);
+    if (out_jpg->seek(out_jpg->ctx, patch->entry1_off_off, S9_SEEK_SET) == 0) {
+        (void)out_jpg->write(out_jpg->ctx, b4, 4u);
+    }
+    if (patch->has_entry2) {
+        wr_tiff32(b4, patch->entry2_size_val, patch->little_endian);
+        if (out_jpg->seek(out_jpg->ctx, patch->entry2_size_off, S9_SEEK_SET) == 0) {
+            (void)out_jpg->write(out_jpg->ctx, b4, 4u);
+        }
+        wr_tiff32(b4, patch->entry2_off_val, patch->little_endian);
+        if (out_jpg->seek(out_jpg->ctx, patch->entry2_off_off, S9_SEEK_SET) == 0) {
+            (void)out_jpg->write(out_jpg->ctx, b4, 4u);
+        }
+    }
+    if (patch->has_xmp_gc && patch->xmp_body_cap > 0u) {
+        char *xmp_tmp = (char *)s9_malloc(al, patch->xmp_body_cap);
+        if (xmp_tmp) {
+            uhdr_format_primary_xmp(xmp_tmp, patch->xmp_body_cap,
+                                    patch->xmp_about,
+                                    patch->xmp_primary_pad,
+                                    patch->xmp_gainmap_len);
+            if (out_jpg->seek(out_jpg->ctx, patch->xmp_body_off, S9_SEEK_SET) == 0) {
+                (void)out_jpg->write(out_jpg->ctx, xmp_tmp, patch->xmp_body_cap);
+            }
+            s9_free(al, xmp_tmp);
+        }
+    }
+    (void)out_jpg->seek(out_jpg->ctx, end_save, S9_SEEK_SET);
+}
+
 int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
                          s9_io_t *out_jpg,
                          const s9_jpeg_fuse_cfg_t *cfg,
@@ -3525,13 +5315,15 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
     s9_jpeg_fuse_stats_t st;
     memset(&st, 0, sizeof(st));
 
-    s9_jpeg_exif_t ex[3];
+    s9_jpeg_exif_t *ex = (s9_jpeg_exif_t *)s9_calloc(al, 3u, sizeof(*ex));
+    if (!ex) return S9_ERR_OOM;
     for (int k = 0; k < 3; ++k) {
-        int rc = s9_jpeg_probe_exif(&in_jpg[k], &ex[k]);
-        if (rc != S9_OK) return rc;
+        int prc = s9_jpeg_probe_exif(&in_jpg[k], &ex[k]);
+        if (prc != S9_OK) { s9_free(al, ex); return prc; }
     }
     if (ex[0].width != ex[1].width || ex[0].width != ex[2].width ||
         ex[0].height != ex[1].height || ex[0].height != ex[2].height) {
+        s9_free(al, ex);
         return S9_ERR_MISMATCH;
     }
 
@@ -3541,19 +5333,26 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
     mertens_luts_t *luts = (mertens_luts_t *)s9_malloc(al, sizeof(*luts));
     coarse_mertens_field_t *coarse = (coarse_mertens_field_t *)s9_calloc(al, 1u, sizeof(*coarse));
     if (!luts || !coarse) {
+        s9_free(al, ex);
         s9_free(al, luts);
         s9_free(al, coarse);
         return S9_ERR_OOM;
     }
     build_mertens_luts(luts);
 
-    /* Determine full-resolution shifts */
+    /* Determine full-resolution shifts using aspect-crop-aware effective sensor pitch */
+    uint32_t eff_w = (ex[0].height * 3u > ex[0].width * 2u)
+                     ? ((ex[0].height * 3u) / 2u) : ex[0].width;
     bool have_caller_shifts = (c.shifts_opt != NULL);
     if (have_caller_shifts) {
-        uint32_t ref_w = (c.ref_sensor_width > 0u) ? c.ref_sensor_width : ex[0].width;
+        uint32_t ref_w = (c.ref_sensor_width > 0u) ? c.ref_sensor_width : eff_w;
         for (int k = 0; k < 3; ++k) {
-            st.shifts[k].dx = (int32_t)(((int64_t)c.shifts_opt[k].dx * (int64_t)ex[0].width + (ref_w >> 1)) / (int64_t)ref_w);
-            st.shifts[k].dy = (int32_t)(((int64_t)c.shifts_opt[k].dy * (int64_t)ex[0].width + (ref_w >> 1)) / (int64_t)ref_w);
+            int64_t nx = (int64_t)c.shifts_opt[k].dx * (int64_t)eff_w;
+            int64_t ny = (int64_t)c.shifts_opt[k].dy * (int64_t)eff_w;
+            st.shifts[k].dx = (int32_t)((nx >= 0) ? ((nx + (int64_t)(ref_w >> 1)) / (int64_t)ref_w)
+                                                  : -(((-nx) + (int64_t)(ref_w >> 1)) / (int64_t)ref_w));
+            st.shifts[k].dy = (int32_t)((ny >= 0) ? ((ny + (int64_t)(ref_w >> 1)) / (int64_t)ref_w)
+                                                  : -(((-ny) + (int64_t)(ref_w >> 1)) / (int64_t)ref_w));
         }
     }
 
@@ -3583,10 +5382,14 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
             s9_align_offset_t th_sh[3] = {{0, 0, 1.0f}, {0, 0, 1.0f}, {0, 0, 1.0f}};
             if (!have_caller_shifts && c.auto_align) {
                 if (c.gyro_priors_opt != NULL) {
-                    uint32_t ref_w = (c.ref_sensor_width > 0u) ? c.ref_sensor_width : ex[0].width;
+                    uint32_t ref_w = (c.ref_sensor_width > 0u) ? c.ref_sensor_width : eff_w;
                     for (int k = 1; k < 3; ++k) {
-                        st.shifts[k].dx = (int32_t)(((int64_t)c.gyro_priors_opt[k].dx * (int64_t)ex[0].width) / (int64_t)ref_w);
-                        st.shifts[k].dy = (int32_t)(((int64_t)c.gyro_priors_opt[k].dy * (int64_t)ex[0].width) / (int64_t)ref_w);
+                        int64_t nx = (int64_t)c.gyro_priors_opt[k].dx * (int64_t)eff_w;
+                        int64_t ny = (int64_t)c.gyro_priors_opt[k].dy * (int64_t)eff_w;
+                        st.shifts[k].dx = (int32_t)((nx >= 0) ? ((nx + (int64_t)(ref_w >> 1)) / (int64_t)ref_w)
+                                                              : -(((-nx) + (int64_t)(ref_w >> 1)) / (int64_t)ref_w));
+                        st.shifts[k].dy = (int32_t)((ny >= 0) ? ((ny + (int64_t)(ref_w >> 1)) / (int64_t)ref_w)
+                                                              : -(((-ny) + (int64_t)(ref_w >> 1)) / (int64_t)ref_w));
                     }
                 } else {
                     int64_t den_w = (int64_t)tw * 256;
@@ -3600,8 +5403,9 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
                         st.shifts[k].dy = (int32_t)((ny >= 0) ? ((ny + (den_h >> 1)) / den_h) : -(((-ny) + (den_h >> 1)) / den_h));
                     }
                 }
-                /* 1:1 full-resolution sharpest-ROI gradient refinement (+-1..2px accuracy, 0 peak heap delta!) */
-                refine_jpeg_shifts_fullres(in_jpg, th_rgb[0], tw, th, ex[0].width, ex[0].height, al, st.shifts);
+                /* Default: 1:1 full-res static-ROI refinement; Fast Fuse: 16x-faster MPF2 (1440x1080) sub-pixel refinement */
+                refine_jpeg_shifts_fullres(in_jpg, ex, th_rgb, tw, th, ex[0].width, ex[0].height,
+                                           c.fast_fuse, al, st.shifts);
                 for (int k = 1; k < 3; ++k) {
                     th_sh[k].dx = (int32_t)(((int64_t)st.shifts[k].dx * (int64_t)tw) / (int64_t)ex[0].width);
                     th_sh[k].dy = (int32_t)(((int64_t)st.shifts[k].dy * (int64_t)th) / (int64_t)ex[0].height);
@@ -3614,7 +5418,7 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
             }
             uint8_t *th_out_rgb = (uint8_t *)s9_malloc(al, tw * th * 3u);
             if (th_out_rgb) {
-                if (mertens_fuse_small_rgb(th_rgb, tw, th, th_sh, luts->exp_lut, al, th_out_rgb, coarse) == S9_OK) {
+                if (mertens_fuse_small_rgb(th_rgb, tw, th, th_sh, luts->exp_lut, al, th_out_rgb, coarse, c.deghost_strength) == S9_OK) {
                     size_t cap = (ex[0].ifd1_thumb_cap < 18432u) ? ex[0].ifd1_thumb_cap : 18432u;
                     fused_thumb_jpg = (uint8_t *)s9_malloc(al, cap);
                     if (fused_thumb_jpg) {
@@ -3653,7 +5457,7 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
             }
             uint8_t *sm_out = (uint8_t *)s9_malloc(al, sw * sh * 3u);
             if (sm_out) {
-                (void)mertens_fuse_small_rgb(sm_rgb, sw, sh, st.shifts, luts->exp_lut, al, sm_out, coarse);
+                (void)mertens_fuse_small_rgb(sm_rgb, sw, sh, st.shifts, luts->exp_lut, al, sm_out, coarse, c.deghost_strength);
                 s9_free(al, sm_out);
             }
         }
@@ -3661,11 +5465,48 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
     }
 
     /*
-     * Step 2: Copy `[0 .. prefix_end_off)` (SOI + APP1 EXIF + APP2 MPF + ICC) from
-     *         0 EV anchor `in_jpg[0]`, patching the newly fused IFD1 thumbnail in-place!
+     * Step 2: Write Primary JPEG prefix (SOI + APP1 EXIF + ICC + MPF, plus Ultra HDR
+     *         GContainer XMP & ISO/IEC 21496-1 APP2 when `c.ultra_hdr` is enabled).
      */
+    const bool has_mpf2 = (ex[0].has_mpf && ex[1].has_mpf && ex[2].has_mpf);
+    uhdr_gm_state_t *gm = NULL;
+    uhdr_hdr_locs_t uhdr_locs;
+    memset(&uhdr_locs, 0, sizeof(uhdr_locs));
+
     int rc = S9_OK;
-    if (ex[0].prefix_end_off <= 2u) {
+    if (c.ultra_hdr && out_jpg->tell != NULL) {
+        /* Identify the underexposed (-EV) frame and its stop separation from 0 EV anchor */
+        int dark_k = 1;
+        double dark_ev = 2.0;
+        if (ex[0].has_exposure || ex[0].has_bias) {
+            double d1 = ex[0].computed_ev - ex[1].computed_ev;
+            double d2 = ex[0].computed_ev - ex[2].computed_ev;
+            if (d2 > d1 && d2 > 0.25) {
+                dark_k = 2; dark_ev = d2;
+            } else if (d1 > 0.25) {
+                dark_k = 1; dark_ev = d1;
+            }
+        } else if (coarse->exp_luma_valid) {
+            uint8_t y1 = coarse->exp_luma[0][32];
+            uint8_t y2 = coarse->exp_luma[1][32];
+            dark_k = (y2 < y1) ? 2 : 1;
+            uint8_t yd = (dark_k == 2) ? y2 : y1;
+            double l0 = (128.0 / 255.0); l0 = l0 * l0;
+            double ld = ((double)yd / 255.0); ld = ld * ld;
+            dark_ev = uhdr_log2_pos((l0 + 0.004) / (ld + 0.004));
+        }
+        if (dark_ev < 0.75) dark_ev = 0.75;
+        if (dark_ev > 3.5)  dark_ev = 3.5;
+
+        gm = uhdr_gm_create(ex[0].width, ex[0].height, dark_k, dark_ev,
+                            c.hdr_headroom_ev, c.smp_opt, al);
+        if (!gm) {
+            rc = S9_ERR_OOM;
+        } else {
+            rc = uhdr_write_primary_prefix(&in_jpg[0], &ex[0], fused_thumb_jpg, fused_thumb_len,
+                                           has_mpf2, out_jpg, al, &st.thumb_bytes, &uhdr_locs);
+        }
+    } else if (ex[0].prefix_end_off <= 2u) {
         uint8_t soi[2] = {0xFFu, 0xD8u};
         if (out_jpg->write(out_jpg->ctx, soi, 2u) != 2u) rc = S9_ERR_IO;
     } else if (ex[0].prefix_end_off <= 65536u) {
@@ -3723,10 +5564,17 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
     if (rc == S9_OK) {
         int64_t p_starts[3] = {0, 0, 0};
         int64_t p_lens[3]   = {0, 0, 0};
+        uint8_t enc_q = (c.fast_fuse && c.quality > 88u) ? 88u : c.quality;
         rc = fuse_jpeg_substream(in_jpg, p_starts, p_lens, out_jpg, false,
-                                 c.quality, c.deghost_strength, st.shifts,
+                                 enc_q, c.deghost_strength, c.fast_fuse, st.shifts,
                                  coarse, luts, c.smp_opt, c.progress_cb, c.progress_ctx,
-                                 al, NULL, NULL, &st.smp_workers_used);
+                                 gm, al, NULL, NULL, &st.smp_workers_used);
+        if (rc == S9_OK && gm) {
+            jpeg_enc_finish(&gm->enc);
+            if (gm->enc.failed || gm->sink.overflow || gm->sink.len < 64u) {
+                rc = S9_ERR_IO;
+            }
+        }
     }
 
     if (rc == S9_OK && out_jpg->tell) {
@@ -3736,31 +5584,55 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
 
     /*
      * Step 4: If Panasonic CIPA APP2 MPF Display Preview (~1440x1080) is present in
-     *         all 3 source JPEGs, stream-fuse MPF Image #2 and populate/apply MPF offsets!
+     *         all 3 source JPEGs, stream-fuse MPF Image #2 (or verbatim-copy anchor's
+     *         MPF2 in Fast Fuse mode).
      */
-    if (rc == S9_OK && ex[0].has_mpf && ex[1].has_mpf && ex[2].has_mpf && st.primary_bytes > 0u) {
+    uint32_t mp2_start = 0u;
+    uint32_t cur_end   = st.primary_bytes;
+    static const uint8_t zpad[64] = {0};
+
+    if (rc == S9_OK && has_mpf2 && st.primary_bytes > 0u) {
         uint8_t ff4[4] = {0xFFu, 0xFFu, 0xFFu, 0xFFu};
-        uint8_t zpad[64];
-        memset(zpad, 0, sizeof(zpad));
         if (out_jpg->write(out_jpg->ctx, ff4, 4u) != 4u) rc = S9_ERR_IO;
         uint32_t cur_off = st.primary_bytes + 4u;
-        uint32_t aligned_off = (cur_off + 63u) & ~63u;
+        uint32_t aligned_off = (cur_off + 511u) & ~511u; /* Match native DC-S9 512B sector alignment for MPF2 */
         uint32_t pad_n = aligned_off - cur_off;
-        if (rc == S9_OK && pad_n > 0u) {
-            if (out_jpg->write(out_jpg->ctx, zpad, pad_n) != pad_n) rc = S9_ERR_IO;
+        while (rc == S9_OK && pad_n > 0u) {
+            uint32_t take = (pad_n > 64u) ? 64u : pad_n;
+            if (out_jpg->write(out_jpg->ctx, zpad, take) != take) rc = S9_ERR_IO;
+            pad_n -= take;
         }
 
-        uint32_t mp2_start = aligned_off;
-        int64_t m_starts[3] = { ex[0].mp2_src_off, ex[1].mp2_src_off, ex[2].mp2_src_off };
-        int64_t m_lens[3]   = { ex[0].mp2_src_size, ex[1].mp2_src_size, ex[2].mp2_src_size };
-        s9_align_offset_t mp_sh[3] = {{0, 0, 1.0f}, {0, 0, 1.0f}, {0, 0, 1.0f}};
-        /* Scale shifts roughly by ~1440 / full_w (~1/4) */
-        for (int k = 1; k < 3; ++k) {
-            mp_sh[k].dx = (st.shifts[k].dx * 1440) / (int32_t)ex[0].width;
-            mp_sh[k].dy = (st.shifts[k].dy * 1440) / (int32_t)ex[0].width;
-        }
+        mp2_start = aligned_off;
+        if (rc == S9_OK && c.fast_fuse && ex[0].mp2_src_size > 0u) {
+            uint8_t *cbuf = (uint8_t *)s9_malloc(al, 8192u);
+            if (!cbuf) {
+                rc = S9_ERR_OOM;
+            } else {
+                if (in_jpg[0].seek(in_jpg[0].ctx, ex[0].mp2_src_off, S9_SEEK_SET) != 0) {
+                    rc = S9_ERR_IO;
+                }
+                uint32_t rem = ex[0].mp2_src_size;
+                while (rc == S9_OK && rem > 0u) {
+                    uint32_t chunk = (rem > 8192u) ? 8192u : rem;
+                    if (in_jpg[0].read(in_jpg[0].ctx, cbuf, chunk) != chunk ||
+                        out_jpg->write(out_jpg->ctx, cbuf, chunk) != chunk) {
+                        rc = S9_ERR_IO;
+                    }
+                    rem -= chunk;
+                }
+                s9_free(al, cbuf);
+            }
+        } else if (rc == S9_OK) {
+            int64_t m_starts[3] = { ex[0].mp2_src_off, ex[1].mp2_src_off, ex[2].mp2_src_off };
+            int64_t m_lens[3]   = { ex[0].mp2_src_size, ex[1].mp2_src_size, ex[2].mp2_src_size };
+            s9_align_offset_t mp_sh[3] = {{0, 0, 1.0f}, {0, 0, 1.0f}, {0, 0, 1.0f}};
+            /* Scale shifts roughly by ~1440 / full_w (~1/4) */
+            for (int k = 1; k < 3; ++k) {
+                mp_sh[k].dx = (st.shifts[k].dx * 1440) / (int32_t)ex[0].width;
+                mp_sh[k].dy = (st.shifts[k].dy * 1440) / (int32_t)ex[0].width;
+            }
 
-        if (rc == S9_OK) {
             /* Copy MPF2's SOI + APP1 header (e.g. 162 bytes on DC-S9) verbatim from anchor! */
             bool wrote_mp2_prefix = false;
             uint8_t *mp2_hdr = (uint8_t *)s9_malloc(al, 4096u);
@@ -3785,19 +5657,46 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
             if (rc == S9_OK) {
                 uint32_t mpf_w = 1u;
                 rc = fuse_jpeg_substream(in_jpg, m_starts, m_lens, out_jpg, !wrote_mp2_prefix,
-                                         90u, c.deghost_strength, mp_sh,
+                                         90u, c.deghost_strength, false, mp_sh,
                                          coarse, luts, c.smp_opt, NULL, NULL,
-                                         al, NULL, NULL, &mpf_w);
+                                         NULL, al, NULL, NULL, &mpf_w);
                 if (mpf_w > st.smp_workers_used) st.smp_workers_used = mpf_w;
             }
         }
 
         if (rc == S9_OK && out_jpg->tell) {
-            uint32_t mp2_end = (uint32_t)out_jpg->tell(out_jpg->ctx);
-            st.mpf_preview_bytes = mp2_end - mp2_start;
+            cur_end = (uint32_t)out_jpg->tell(out_jpg->ctx);
+            st.mpf_preview_bytes = cur_end - mp2_start;
+        }
+    }
 
-            /* Pad total file size to 512-byte sector boundary like Panasonic S9 */
-            uint32_t rem512 = mp2_end & 511u;
+    /*
+     * Step 5: Append Ultra HDR Gain Map (when enabled), pad EOF to 512B sector boundary,
+     *         populate `st.mpf_patch`, and patch seekable output streams in-place.
+     */
+    uint32_t gm_start = 0u;
+    if (rc == S9_OK && gm && st.primary_bytes > 0u) {
+        uint32_t aligned_gm = (cur_end + 63u) & ~63u;
+        uint32_t pad_n = aligned_gm - cur_end;
+        if (pad_n > 0u) {
+            if (out_jpg->write(out_jpg->ctx, zpad, pad_n) != pad_n) rc = S9_ERR_IO;
+        }
+        gm_start = aligned_gm;
+        if (rc == S9_OK) {
+            if (out_jpg->write(out_jpg->ctx, gm->sink.buf, gm->sink.len) != gm->sink.len) {
+                rc = S9_ERR_IO;
+            } else {
+                st.gainmap_bytes = (uint32_t)gm->sink.len;
+                cur_end = gm_start + st.gainmap_bytes;
+            }
+        }
+    }
+
+    if (rc == S9_OK && (has_mpf2 || gm) && st.primary_bytes > 0u && out_jpg->tell) {
+        /* Keep Gain Map EOI (FF D9) flush at EOF for GContainer / libultrahdr compatibility;
+         * only pad non-Ultra-HDR Panasonic MPF2 files to a 512-byte sector boundary. */
+        if (!gm) {
+            uint32_t rem512 = cur_end & 511u;
             if (rem512 != 0u) {
                 uint32_t tail_pad = 512u - rem512;
                 while (tail_pad > 0u) {
@@ -3806,37 +5705,54 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
                     tail_pad -= take;
                 }
             }
+        }
 
-            st.mpf_patch.valid            = true;
-            st.mpf_patch.little_endian    = ex[0].mpf_little_endian;
-            st.mpf_patch.entry0_size_off  = ex[0].mpf_entry0_size_off;
-            st.mpf_patch.entry0_size_val  = st.primary_bytes;
-            st.mpf_patch.entry1_size_off  = ex[0].mpf_entry1_size_off;
-            st.mpf_patch.entry1_size_val  = st.mpf_preview_bytes;
-            st.mpf_patch.entry1_off_off   = ex[0].mpf_entry1_off_off;
-            st.mpf_patch.entry1_off_val   = mp2_start - ex[0].mpf_tiff_off;
+        if (rc == S9_OK) {
+            st.mpf_patch.valid = true;
+            if (gm) {
+                st.mpf_patch.little_endian   = uhdr_locs.mpf_le;
+                st.mpf_patch.entry0_size_off = uhdr_locs.e0_sz_off;
+                st.mpf_patch.entry0_size_val = st.primary_bytes;
+                if (has_mpf2) {
+                    st.mpf_patch.entry1_size_off = uhdr_locs.e1_sz_off;
+                    st.mpf_patch.entry1_size_val = st.mpf_preview_bytes;
+                    st.mpf_patch.entry1_off_off  = uhdr_locs.e1_off_off;
+                    st.mpf_patch.entry1_off_val  = mp2_start - uhdr_locs.mpf_tiff_off;
+                    st.mpf_patch.has_entry2      = false;
+                } else {
+                    st.mpf_patch.entry1_size_off = uhdr_locs.e1_sz_off;
+                    st.mpf_patch.entry1_size_val = st.gainmap_bytes;
+                    st.mpf_patch.entry1_off_off  = uhdr_locs.e1_off_off;
+                    st.mpf_patch.entry1_off_val  = gm_start - uhdr_locs.mpf_tiff_off;
+                    st.mpf_patch.has_entry2      = false;
+                }
+                st.mpf_patch.has_xmp_gc      = true;
+                st.mpf_patch.xmp_body_off    = uhdr_locs.xmp_body_off;
+                st.mpf_patch.xmp_body_cap    = uhdr_locs.xmp_body_cap;
+                st.mpf_patch.xmp_primary_pad = gm_start - st.primary_bytes;
+                st.mpf_patch.xmp_gainmap_len = st.gainmap_bytes;
+                memcpy(st.mpf_patch.xmp_about, uhdr_locs.xmp_about, sizeof(st.mpf_patch.xmp_about));
+            } else {
+                st.mpf_patch.little_endian   = ex[0].mpf_little_endian;
+                st.mpf_patch.entry0_size_off = ex[0].mpf_entry0_size_off;
+                st.mpf_patch.entry0_size_val = st.primary_bytes;
+                st.mpf_patch.entry1_size_off = ex[0].mpf_entry1_size_off;
+                st.mpf_patch.entry1_size_val = st.mpf_preview_bytes;
+                st.mpf_patch.entry1_off_off  = ex[0].mpf_entry1_off_off;
+                st.mpf_patch.entry1_off_val  = mp2_start - ex[0].mpf_tiff_off;
+                st.mpf_patch.has_entry2      = false;
+                st.mpf_patch.has_xmp_gc      = false;
+            }
 
-            /* If output stream supports seek (PC / host), patch APP2 MPF header immediately! */
-            if (rc == S9_OK && out_jpg->seek) {
-                int64_t end_save = out_jpg->tell(out_jpg->ctx);
-                uint8_t b4[4];
-                wr_tiff32(b4, st.mpf_patch.entry0_size_val, st.mpf_patch.little_endian);
-                if (out_jpg->seek(out_jpg->ctx, st.mpf_patch.entry0_size_off, S9_SEEK_SET) == 0) {
-                    (void)out_jpg->write(out_jpg->ctx, b4, 4u);
-                }
-                wr_tiff32(b4, st.mpf_patch.entry1_size_val, st.mpf_patch.little_endian);
-                if (out_jpg->seek(out_jpg->ctx, st.mpf_patch.entry1_size_off, S9_SEEK_SET) == 0) {
-                    (void)out_jpg->write(out_jpg->ctx, b4, 4u);
-                }
-                wr_tiff32(b4, st.mpf_patch.entry1_off_val, st.mpf_patch.little_endian);
-                if (out_jpg->seek(out_jpg->ctx, st.mpf_patch.entry1_off_off, S9_SEEK_SET) == 0) {
-                    (void)out_jpg->write(out_jpg->ctx, b4, 4u);
-                }
-                (void)out_jpg->seek(out_jpg->ctx, end_save, S9_SEEK_SET);
+            /* If output stream supports seek (PC / host), patch APP2 MPF + XMP immediately! */
+            if (out_jpg->seek) {
+                jpeg_patch_seekable_output(out_jpg, &st.mpf_patch, al);
             }
         }
     }
 
+    uhdr_gm_destroy(gm, al);
+    s9_free(al, ex);
     s9_free(al, luts);
     s9_free(al, coarse);
     if (out_stats) *out_stats = st;

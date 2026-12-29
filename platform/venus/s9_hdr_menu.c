@@ -49,6 +49,8 @@ void s9_hdr_cfg_default(s9_hdr_cfg_t *cfg) {
     cfg->deghost_level = 1U;                /* Normal motion de-ghosting */
     cfg->shoulder_pct = 65U;                /* 0.65 C1 highlight shoulder */
     cfg->wake_key = (uint8_t)S9_WAKE_DEL_Q; /* Default: Delete + Q chord */
+    cfg->fast_fuse = 0U;                    /* Default: Standard full-quality core */
+    cfg->ultra_hdr = 0U;                    /* Default: Off (opt-in ISO 21496-1 Ultra HDR) */
 }
 
 void s9_hdr_menu_init(s9_hdr_menu_state_t *st) {
@@ -76,6 +78,10 @@ static void cycle_item(s9_hdr_cfg_t *c, uint8_t cursor, int delta) {
         c->deghost_level = (uint8_t)((c->deghost_level + 3U + (uint8_t)(delta < 0 ? 2U : 1U)) % 3U);
     } else if (cursor == 8U) {
         c->wake_key = (uint8_t)((c->wake_key + 3U + (uint8_t)(delta < 0 ? 2U : 1U)) % 3U);
+    } else if (cursor == 9U) {
+        c->fast_fuse = (uint8_t)(c->fast_fuse ? 0U : 1U);
+    } else if (cursor == 10U) {
+        c->ultra_hdr = (uint8_t)(c->ultra_hdr ? 0U : 1U);
     }
 }
 
@@ -111,17 +117,17 @@ bool s9_hdr_menu_handle_key(s9_hdr_menu_state_t *st, s9_hdr_key_t key) {
             st->cursor = (uint8_t)((st->cursor + 1U) % S9_HDR_MENU_ITEM_COUNT);
             return true;
         case S9_KEY_LEFT:
-            if (st->cursor == 9U) return false;
+            if (st->cursor == 11U) return false;
             cycle_item(&st->cfg, st->cursor, -1);
             st->dirty = true;
             return true;
         case S9_KEY_RIGHT:
-            if (st->cursor == 9U) return false;
+            if (st->cursor == 11U) return false;
             cycle_item(&st->cfg, st->cursor, +1);
             st->dirty = true;
             return true;
         case S9_KEY_OK:
-            if (st->cursor == 9U) {
+            if (st->cursor == 11U) {
                 if (st->busy != S9_HDR_FUSING) {
                     st->fuse_now_requested = true;
                     st->menu_open = false;
@@ -167,6 +173,8 @@ void s9_hdr_cfg_to_fuse_config(const s9_hdr_cfg_t *cfg, s9_fuse_config_t *out_fu
     } else {
         out_fuse->align.mode = S9_ALIGN_NONE;
     }
+    out_fuse->fast_fuse = (cfg->fast_fuse != 0U);
+    out_fuse->align.fast_mode = out_fuse->fast_fuse;
 }
 
 bool s9_auto_hdr_should_trigger(const s9_hdr_cfg_t *cfg,
@@ -236,9 +244,11 @@ int s9_hdr_cfg_save(s9_io_t *io, const s9_hdr_cfg_t *cfg) {
     rec[8] = cfg->save_originals;
     rec[9] = cfg->deghost_level;
     rec[10] = cfg->shoulder_pct;
-    rec[11] = (uint8_t)(((cfg->wake_key <= 3U) ? cfg->wake_key : 0U) |
+    rec[11] = (uint8_t)(((cfg->wake_key <= 2U) ? cfg->wake_key : 0U) |
+                        (cfg->ultra_hdr ? 0x08U : 0x00U) |
                         (cfg->keep_rw2 ? 0x00U : 0x10U) |
                         (cfg->raw14_en ? 0x00U : 0x20U) |
+                        (cfg->fast_fuse ? 0x40U : 0x00U) |
                         (cfg->auto_aeb ? 0x00U : 0x80U));
     uint32_t crc = cfg_crc32(rec, 12U);
     cfg_wr32le(rec + 12U, crc);
@@ -275,9 +285,11 @@ int s9_hdr_cfg_load(s9_io_t *io, s9_hdr_cfg_t *out_cfg) {
     out_cfg->save_originals = rec[8] ? 1U : 0U;
     out_cfg->deghost_level = (rec[9] <= 2U) ? rec[9] : 1U;
     out_cfg->shoulder_pct = (rec[10] >= 35U && rec[10] <= 90U) ? rec[10] : 65U;
-    out_cfg->wake_key = ((rec[11] & 0x0FU) <= 3U) ? (rec[11] & 0x0FU) : 0U;
+    out_cfg->wake_key = ((rec[11] & 0x03U) <= 2U) ? (rec[11] & 0x03U) : 0U;
+    out_cfg->ultra_hdr = (rec[11] & 0x08U) ? 1U : 0U;
     out_cfg->keep_rw2 = (rec[11] & 0x10U) ? 0U : 1U;
     out_cfg->raw14_en = (rec[11] & 0x20U) ? 0U : 1U;
+    out_cfg->fast_fuse = (rec[11] & 0x40U) ? 1U : 0U;
     out_cfg->auto_aeb = (rec[11] & 0x80U) ? 0U : 1U;
     return S9_OK;
 }
@@ -873,6 +885,8 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
         "手持防抖对齐",
         "运动去鬼影",
         "菜单唤醒按键",
+        "极速合成",
+        "Ultra HDR",
         "立即合成最近3张 [测试]"
     };
     static const char *const mode_vals[3]  = {"关闭", "自动", "开启"};
@@ -899,7 +913,9 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
     vals[6] = align_vals[st->cfg.align_pref % 3U];
     vals[7] = degh_vals[st->cfg.deghost_level % 3U];
     vals[8] = wake_vals[st->cfg.wake_key % 3U];
-    vals[9] = (st->busy == S9_HDR_FUSING) ? "正在合成中..." : "[按 SET 立即合成]";
+    vals[9] = st->cfg.fast_fuse ? "开启" : "关闭";
+    vals[10] = st->cfg.ultra_hdr ? "开启" : "关闭";
+    vals[11] = (st->busy == S9_HDR_FUSING) ? "正在合成中..." : "[按 SET 立即合成]";
 
     bool hdr_enabled = (st->cfg.mode != S9_HDR_MODE_OFF);
 
@@ -909,7 +925,7 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
         uint32_t ry = wy + 48U + vis * 42U;
         bool sel = (st->cursor == row);
         /* Row 3 (14-BIT RAW) & Row 8 (SHORTCUT) stay bright even when HDR == OFF! */
-        bool dim = (!hdr_enabled && ((row >= 1U && row <= 2U) || (row >= 4U && row <= 7U)));
+        bool dim = (!hdr_enabled && ((row >= 1U && row <= 2U) || (row >= 4U && row <= 7U) || row == 9U || row == 10U));
         uint32_t row_bg = sel ? S9_OSD_RGBA(0xE5, 0x9E, 0x00, 0xF2)
                               : S9_OSD_RGBA(0x1C, 0x20, 0x29, 0xB8);
         uint32_t lbl_fg = sel ? S9_OSD_RGBA(0x10, 0x12, 0x14, 0xFF)
@@ -930,7 +946,7 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
                               st->cfg.ev_step, sel, hdr_enabled);
         }
 
-        if (sel && row < 9U) {
+        if (sel && row < 11U) {
             osd_draw_text(argb_fb, width, height, px + 462U, ry + 12U, 2U, "<", val_fg);
             osd_draw_text(argb_fb, width, height, px + 480U, ry + 12U, 2U, vals[row], val_fg);
             osd_draw_text(argb_fb, width, height, px + pw - 38U, ry + 12U, 2U, ">", val_fg);
@@ -1022,6 +1038,18 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
             (void)str_append(hint, sizeof(hint), hp, "取景下同时按删除+Q呼出菜单");
         }
     } else if (st->cursor == 9U) {
+        if (st->cfg.fast_fuse) {
+            (void)str_append(hint, sizeof(hint), hp, "极速合成: 跳过重扫与局部微对比融合, 速度更快");
+        } else {
+            (void)str_append(hint, sizeof(hint), hp, "标准核心: 完整局部融合与精配准, 无画质妥协");
+        }
+    } else if (st->cursor == 10U) {
+        if (st->cfg.ultra_hdr) {
+            (void)str_append(hint, sizeof(hint), hp, "Ultra HDR: 写入ISO增益图, 支持HDR屏高亮显示");
+        } else {
+            (void)str_append(hint, sizeof(hint), hp, "关闭: 输出标准SDR JPG, 兼容所有设备");
+        }
+    } else if (st->cursor == 11U) {
         if (st->last_out_num > 0U) {
             hp = str_append(hint, sizeof(hint), hp, "上次输出槽位: ");
             hp = str_append_u32(hint, sizeof(hint), hp, (uint32_t)st->dcf_folder);

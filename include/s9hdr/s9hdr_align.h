@@ -28,6 +28,7 @@ typedef struct s9_align_config {
     int32_t max_shift_px; /* Maximum search radius in full-res pixels (default 32) */
     /* Optional per-frame gyro hints when mode == S9_ALIGN_GYRO_HINT (length = frame_count). */
     const s9_align_offset_t *gyro_hints;
+    bool fast_mode; /* Reduced alignment height & search budget for fast_fuse mode (default false) */
 } s9_align_config_t;
 
 /*

@@ -169,7 +169,6 @@ extern "C" {
 #define S9_FW0210_FAST_DMA_RD_BYTES    0x00020000U /* 128 KiB SD DMA read-ahead buffer */
 #define S9_FW0210_TIER0_BLOCK_BYTES    0x02600000U /* 38.0 MiB single allocation (~34 MiB RAM stage for high-ISO 14b RW2) */
 #define S9_FW0210_TIER0_POOL_BYTES     0x02680000U /* 38.5 MiB Tier-0 MPL pool */
-#define S9_FW0210_RAM_STAGE_BYTES      0x01900000U /* 25.0 MiB in-RAM V8/JPEG staging */
 #define S9_FW0210_TIER1_BLOCK_BYTES    0x01C00000U /* 28.0 MiB single allocation (OSD + IO + 24 MiB RAM stage) */
 #define S9_FW0210_TIER1_POOL_BYTES     0x01C80000U /* 28.5 MiB Tier-1 MPL pool */
 #define S9_FW0210_OSD_BLOCK_BYTES      0x002FA000U /* 2.98 MiB single allocation (OSD + 512KB IO + 128KB DMA) */

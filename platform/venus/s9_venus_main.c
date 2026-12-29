@@ -176,6 +176,14 @@ static uint8_t g_mpl_copy[0x28] __attribute__((aligned(16)));
 static uint8_t g_mpl_tmpl[0x28] __attribute__((aligned(16)));
 static uint8_t g_probe_fobj[64] __attribute__((aligned(64)));
 static s9_ram_stage_io_t g_ram_stage;
+static s9_ram_stage_io_t g_jpg_in_ram[3];
+static char g_tmp_rw2_path[64];
+static char g_tmp_jpg_path[64];
+static uint32_t g_rename_fallbacks;
+static uint32_t g_jpg_preloaded_cnt;
+static uint64_t g_del_bak_ticks;
+static uint64_t g_del_dcf_ticks;
+static uint64_t g_dcf_cmt_ticks;
 static char g_probe_path[64];
 static char g_cand_rw2[8][64];
 static char g_cand_jpg[8][64];
@@ -466,6 +474,10 @@ static void cfg_parse(s9_sd_cfg_t *c, s9_hdr_cfg_t *mc, const char *text, size_t
             } else {
                 mc->wake_key = (uint8_t)S9_WAKE_DEL_Q; /* Default: 删除+Q */
             }
+        } else if (mc && key_eq(ln, klen, "FAST_FUSE")) {
+            mc->fast_fuse = (vbuf[0] == '1' || key_eq(vbuf, vb_len, "ON")) ? 1u : 0u;
+        } else if (mc && key_eq(ln, klen, "ULTRA_HDR")) {
+            mc->ultra_hdr = (vbuf[0] == '1' || key_eq(vbuf, vb_len, "ON")) ? 1u : 0u;
         }
     }
 }
@@ -505,6 +517,8 @@ static bool save_cfg_to_sd(void) {
     sb_str(&sb, "SAVE_ORIGINALS="); sb_u64(&sb, g_menu.cfg.save_originals ? 1u : 0u); sb_str(&sb, "\r\n");
     sb_str(&sb, "DEGHOST_LEVEL="); sb_u64(&sb, g_menu.cfg.deghost_level % 3u); sb_str(&sb, "\r\n");
     sb_str(&sb, "WAKE_KEY="); sb_str(&sb, wk_s[g_menu.cfg.wake_key % 3u]); sb_str(&sb, "\r\n");
+    sb_str(&sb, "FAST_FUSE="); sb_u64(&sb, g_menu.cfg.fast_fuse ? 1u : 0u); sb_str(&sb, "\r\n");
+    sb_str(&sb, "ULTRA_HDR="); sb_u64(&sb, g_menu.cfg.ultra_hdr ? 1u : 0u); sb_str(&sb, "\r\n");
     sb_str(&sb, "ROLLOFF="); sb_u64(&sb, g_cfg.rolloff ? 1u : 0u); sb_str(&sb, "\r\n");
     sb_str(&sb, "IN1="); sb_str(&sb, g_cfg.in_path[0]); sb_str(&sb, "\r\n");
     sb_str(&sb, "IN2="); sb_str(&sb, g_cfg.in_path[1]); sb_str(&sb, "\r\n");
@@ -1323,14 +1337,19 @@ static int venus_smp_spawn(void *exec_ctx, s9_smp_worker_fn fn, void *task_ctx) 
 static bool venus_smp_await_or_cancel(void *exec_ctx) {
     (void)exec_ctx;
     uint64_t frq = s9_aarch64_read_cntfrq();
+    if (frq == 0u) frq = S9_FW0210_CNTVCT_DEFAULT_HZ;
     uint64_t t0  = s9_aarch64_read_cntvct();
-    uint64_t max_dt = (frq > 2000u) ? (frq / 2000u) : 0u; /* 0.5 ms bound */
+    uint64_t max_dt = frq / 200u; /* 5 ms wake-up window (once per photo) */
+    if (max_dt == 0u) max_dt = 120000u;
 
-    for (uint32_t spin = 0u; spin < 512u; ++spin) {
+    for (uint32_t spin = 0u; spin < 500000u; ++spin) {
         uint32_t st = __atomic_load_n(&g_smp_slot.state, __ATOMIC_ACQUIRE);
         if (st == 2u || st == 4u) return true;
         if (st != 1u) return false;
-        if (max_dt > 0u && (s9_aarch64_read_cntvct() - t0) >= max_dt) break;
+        if ((s9_aarch64_read_cntvct() - t0) >= max_dt) break;
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
     }
 
     uint32_t exp = 1u;
@@ -1829,6 +1848,16 @@ static void build_dcim_jpg_path(char *dst, size_t cap, uint16_t folder, uint16_t
     build_dcim_ext_path(dst, cap, folder, num, prefix, ".JPG");
 }
 
+/* Same-directory 8.3 .TMP path inside A:\DCIM\<folder>_PANA\ so DFS_RENAME succeeds without copying */
+static void build_dcim_tmp_path(char *dst, size_t cap, uint16_t folder, const char *filename) {
+    str_buf_t sb;
+    sb_init(&sb, dst, cap);
+    sb_str(&sb, "A:\\DCIM\\");
+    sb_u64(&sb, folder);
+    sb_str(&sb, "_PANA\\");
+    sb_str(&sb, filename);
+}
+
 /* Probe whether DCF slot <folder>-<num> exists on SD (.RW2 and/or .JPG, P or _ prefix) */
 static bool dcim_slot_probe_ex(uint16_t folder, uint16_t num,
                                bool *out_has_rw2, bool *out_has_jpg, char *out_prefix) {
@@ -2115,6 +2144,21 @@ static int venus_copy_file_patched(const char *src_path,
         }
         if (got == 0u) break;
         if (first && mpf_patch && mpf_patch->valid) {
+            size_t need_len = (size_t)mpf_patch->entry0_size_off + 4u;
+            if ((size_t)mpf_patch->entry1_size_off + 4u > need_len) need_len = (size_t)mpf_patch->entry1_size_off + 4u;
+            if ((size_t)mpf_patch->entry1_off_off  + 4u > need_len) need_len = (size_t)mpf_patch->entry1_off_off  + 4u;
+            if (mpf_patch->has_entry2) {
+                if ((size_t)mpf_patch->entry2_size_off + 4u > need_len) need_len = (size_t)mpf_patch->entry2_size_off + 4u;
+                if ((size_t)mpf_patch->entry2_off_off  + 4u > need_len) need_len = (size_t)mpf_patch->entry2_off_off  + 4u;
+            }
+            if (mpf_patch->has_xmp_gc && mpf_patch->xmp_body_cap > 0u) {
+                size_t xend = (size_t)mpf_patch->xmp_body_off + (size_t)mpf_patch->xmp_body_cap;
+                if (xend > need_len) need_len = xend;
+            }
+            if (need_len > (size_t)got) {
+                rc = S9_ERR_IO;
+                break;
+            }
             s9_jpeg_apply_mpf_patch_mem(buf, (size_t)got, mpf_patch);
         }
         int32_t wr = first ? g_fs_ops.write_file(g_fs_ops.user_ctx, dst_path, buf, got)
@@ -2210,6 +2254,54 @@ static void venus_delete_file_if_supported(const char *path) {
     }
 }
 
+/* Sequentially preload an SD file into 64B-aligned DRAM in 256 KiB bursts (false if > cap or I/O error) */
+static bool venus_preload_file_to_ram(const char *path, uint8_t *dst, size_t cap, size_t *out_len) {
+    if (!path || !path[0] || !dst || cap < 65536u || !out_len ||
+        !g_fs_ops.file_open || !g_fs_ops.file_read || !g_fs_ops.file_close) {
+        return false;
+    }
+    memset(g_probe_fobj, 0, sizeof(g_probe_fobj));
+    if (g_fs_ops.file_open(g_fs_ops.user_ctx, g_probe_fobj, path, S9_VENUS_MODE_READ) != 0U) {
+        return false;
+    }
+    g_io_stats.opens += 1u;
+
+    size_t total = 0u;
+    bool ok = true;
+    const uint32_t max_chunk = 262144u; /* 256 KiB sequential SD DMA bursts */
+    while (total < cap) {
+        size_t rem = cap - total;
+        uint32_t req = (rem > (size_t)max_chunk) ? max_chunk : (uint32_t)rem;
+        uint32_t got = 0u;
+        uint64_t t0 = g_fs_ops.now_ticks ? g_fs_ops.now_ticks() : 0u;
+        uint32_t st = g_fs_ops.file_read(g_fs_ops.user_ctx, g_probe_fobj, dst + total, req, &got);
+        if (g_fs_ops.now_ticks) g_io_stats.read_ticks += (g_fs_ops.now_ticks() - t0);
+        g_io_stats.reads += 1u;
+        g_io_stats.bytes_read += (uint64_t)got;
+        if (st != 0U && st != S9_FW0210_FILE_EOF_STATUS) {
+            ok = false;
+            break;
+        }
+        total += (size_t)got;
+        if (got == 0u || st == S9_FW0210_FILE_EOF_STATUS || got < req) {
+            break;
+        }
+        if (total == cap) {
+            /* Verify file actually ended at cap; if more bytes remain, abort preload cleanly */
+            uint32_t extra = 0u;
+            uint32_t st2 = g_fs_ops.file_read(g_fs_ops.user_ctx, g_probe_fobj, g_io_chunk_buf, 64u, &extra);
+            if ((st2 != 0U && st2 != S9_FW0210_FILE_EOF_STATUS) || extra > 0u) {
+                ok = false;
+            }
+            break;
+        }
+    }
+    (void)g_fs_ops.file_close(g_fs_ops.user_ctx, g_probe_fobj);
+    if (!ok || total < 64u) return false;
+    *out_len = total;
+    return true;
+}
+
 static int venus_move_to_backup(const char *src_path, const char *bak_path) {
     if (!src_path || !src_path[0] || !bak_path || !bak_path[0]) return S9_ERR_INVALID_ARG;
     if (!venus_file_exists(src_path)) return S9_ERR_IO;
@@ -2219,6 +2311,7 @@ static int venus_move_to_backup(const char *src_path, const char *bak_path) {
             return S9_OK;
         }
     }
+    g_rename_fallbacks += 1u;
     int rc = venus_copy_file_patched(src_path, bak_path, NULL);
     if (rc == S9_OK && venus_file_exists(bak_path)) {
         if (venus_delete_file_checked(src_path)) {
@@ -2244,6 +2337,7 @@ static int venus_commit_tmp_to_final(const char *tmp_path,
             return S9_OK;
         }
     }
+    g_rename_fallbacks += 1u;
     int rc = venus_copy_file_patched(tmp_path, final_path, mpf_patch);
     if (rc != S9_OK || !venus_file_exists(final_path)) {
         venus_delete_file_if_supported(final_path);
@@ -2319,7 +2413,7 @@ static void write_fuse_progress(void *ctx, const char *stage, uint32_t step, uin
         uint64_t dt = s9_aarch64_read_cntvct() - g_fuse_t0;
         str_buf_t sb;
         sb_init(&sb, g_log_buf, sizeof(g_log_buf));
-        sb_str(&sb, "S9HDR v0.1.0 (DC-S9 FW 0210)\r\n");
+        sb_str(&sb, "S9HDR v" S9HDR_VERSION_STRING " (DC-S9 FW 0210)\r\n");
         sb_str(&sb, "MODE=FUSE\r\n");
         sb_str(&sb, "STAGE="); sb_str(&sb, stage ? stage : "?");
         sb_ch(&sb, ' '); sb_u64(&sb, step); sb_ch(&sb, '/'); sb_u64(&sb, total);
@@ -2349,6 +2443,7 @@ static int execute_three_frame_fuse(const char *in0, const char *in1, const char
                                     const char *out_primary, const char *out_fallback,
                                     const double *manual_ev_opt,
                                     const s9_align_offset_t *gyro_priors_opt,
+                                    const s9_align_offset_t *exact_shifts_opt,
                                     int st_rc) {
     const char *ins[3] = {in0, in1, in2};
     const char *chosen_out = out_primary;
@@ -2418,7 +2513,11 @@ static int execute_three_frame_fuse(const char *in0, const char *in1, const char
     }
     if (rc == S9_OK) {
         s9_hdr_cfg_to_fuse_config(&g_menu.cfg, &g_fuse_cfg);
-        if (g_menu.cfg.align_pref == (uint8_t)S9_HDR_ALIGN_GYRO) {
+        if (exact_shifts_opt != NULL && g_menu.cfg.align_pref != (uint8_t)S9_HDR_ALIGN_OFF) {
+            /* Reuse static-locked 1:1 shifts from JPEG pass — skips 3-frame V8 alignment decode! */
+            g_fuse_cfg.align.mode = S9_ALIGN_GYRO_HINT;
+            g_fuse_cfg.align.gyro_hints = exact_shifts_opt;
+        } else if (g_menu.cfg.align_pref == (uint8_t)S9_HDR_ALIGN_GYRO) {
             if (gyro_priors_opt != NULL) {
                 g_fuse_cfg.align.mode = S9_ALIGN_GYRO_HINT;
                 g_fuse_cfg.align.gyro_hints = gyro_priors_opt;
@@ -2490,7 +2589,7 @@ static int execute_three_frame_fuse(const char *in0, const char *in1, const char
 
     str_buf_t sb;
     sb_init(&sb, g_log_buf, sizeof(g_log_buf));
-    sb_str(&sb, "S9HDR v0.1.0 (DC-S9 FW 0210)\r\n");
+    sb_str(&sb, "S9HDR v" S9HDR_VERSION_STRING " (DC-S9 FW 0210)\r\n");
     sb_str(&sb, "MODE=FUSE\r\n");
     sb_str(&sb, "SELFTEST="); sb_str(&sb, (st_rc == S9_OK) ? "PASS\r\n" : "FAIL\r\n");
     sb_str(&sb, "RAW14_CFG="); sb_u64(&sb, g_menu.cfg.raw14_en);
@@ -2625,20 +2724,52 @@ static int execute_three_jpeg_fuse(const char *j0, const char *j1, const char *j
 
     int rc = S9_OK;
     int opened = 0;
+    bool use_ram_stage = (g_osd.ram_stage_buf != NULL && g_osd.ram_stage_cap >= 0x1000000u);
+    size_t out_stage_cap = g_osd.ram_stage_cap;
+    g_jpg_preloaded_cnt = 0u;
+
+    /*
+     * Partition ram_stage_buf during JPEG synthesis:
+     *   [0 .. out_stage_cap)        : DRAM-staged fused output JPEG (in-place MPF/XMP patching)
+     *   [preload_off .. cap)        : sequentially preloaded input JPEGs (256 KiB SD bursts)
+     * Any input that exceeds the remaining preload slice falls back cleanly to 64 KiB SD reads.
+     */
+    size_t preload_off = 0u;
+    if (use_ram_stage) {
+        size_t res_out = (g_osd.ram_stage_cap > 0x1200000u) ? 0xE00000u : 0xC00000u;
+        preload_off = (res_out + 63u) & ~(size_t)63u;
+    }
     for (int i = 0; i < 3; ++i) {
-        rc = s9_venus_io_open(&g_in_ctx[i], &g_fs_ops, ins[i], S9_VENUS_MODE_READ, &g_in_io[i]);
-        if (rc != S9_OK) break;
+        bool preloaded = false;
+        if (use_ram_stage && preload_off + 65536u <= g_osd.ram_stage_cap) {
+            size_t flen = 0u;
+            uint8_t *slice = g_osd.ram_stage_buf + preload_off;
+            size_t rem = g_osd.ram_stage_cap - preload_off;
+            if (venus_preload_file_to_ram(ins[i], slice, rem, &flen)) {
+                g_jpg_in_ram[i].len = flen;
+                ram_stage_open(&g_jpg_in_ram[i], slice, flen, false, true, &g_in_io[i]);
+                preload_off = (preload_off + flen + 63u) & ~(size_t)63u;
+                g_jpg_preloaded_cnt += 1u;
+                preloaded = true;
+            }
+        }
+        if (!preloaded) {
+            rc = s9_venus_io_open(&g_in_ctx[i], &g_fs_ops, ins[i], S9_VENUS_MODE_READ, &g_in_io[i]);
+            if (rc != S9_OK) break;
+        }
         opened++;
+    }
+    if (use_ram_stage && g_jpg_preloaded_cnt > 0u) {
+        out_stage_cap = (g_osd.ram_stage_cap > 0x1200000u) ? 0xE00000u : 0xC00000u;
     }
 
     bool out_opened = false;
-    bool use_ram_stage = (g_osd.ram_stage_buf != NULL && g_osd.ram_stage_cap >= 0x1000000u);
     size_t wcap = 0u;
     uint8_t *wbuf = get_active_io_buf(&wcap);
     if (rc == S9_OK) {
         if (use_ram_stage) {
             /* Stage entire fused JPEG in DRAM (with native seek so MPF offsets patch in-place!) */
-            ram_stage_open(&g_ram_stage, g_osd.ram_stage_buf, g_osd.ram_stage_cap, true, true, &g_out_io);
+            ram_stage_open(&g_ram_stage, g_osd.ram_stage_buf, out_stage_cap, true, true, &g_out_io);
             out_opened = true;
             if (out_staged_in_ram) *out_staged_in_ram = true;
         } else {
@@ -2667,6 +2798,8 @@ static int execute_three_jpeg_fuse(const char *j0, const char *j1, const char *j
         jcfg.progress_cb = write_jpeg_progress;
         jcfg.progress_ctx = NULL;
         jcfg.smp_opt = can_smp_jpg ? &jpg_smp : NULL;
+        jcfg.fast_fuse = (g_menu.cfg.fast_fuse != 0u);
+        jcfg.ultra_hdr = (g_menu.cfg.ultra_hdr != 0u);
         rc = s9_jpeg_fuse_streams(g_in_io, &g_out_io, &jcfg, &tracked, &g_jpeg_stats);
     }
 
@@ -2896,7 +3029,7 @@ static bool select_verified_auto_aeb_burst(size_t cand_cnt,
 
 /*
  * P0-2 / P0-3 / P1-5 Transactional Output Commit & Atomic Backup Rollback:
- *   1. Flush RAM-staged JPG to "A:\S9HDR_J.TMP" and validate all .TMP outputs BEFORE touching originals;
+ *   1. Flush RAM-staged JPG to same-folder S9HDR_J.TMP and validate all .TMP outputs BEFORE touching originals;
  *   2. Back up originals (_EV1.._EV3 when save_orig==true, or _BAK for target slot 3 when save_orig==false),
  *      rolling back every completed rename immediately if ANY backup fails;
  *   3. Commit .TMP outputs into slot 3 and verify final files exist (rolling back slot 3 on any error);
@@ -2913,7 +3046,9 @@ static int commit_dcim_outputs_and_cleanup(uint16_t folder,
                                            uint32_t *out_del_ok,
                                            uint32_t *out_del_expected,
                                            bool *out_dcf_synced,
-                                           bool *out_clean_warn) {
+                                           bool *out_clean_warn,
+                                           uint64_t *out_commit_ticks,
+                                           uint64_t *out_del_ticks) {
     static const char *const ev_jpg_sfx[3] = {"_EV1.JPG", "_EV2.JPG", "_EV3.JPG"};
     static const char *const ev_rw2_sfx[3] = {"_EV1.RW2", "_EV2.RW2", "_EV3.RW2"};
 
@@ -2921,8 +3056,12 @@ static int commit_dcim_outputs_and_cleanup(uint16_t folder,
     *out_del_expected = 0u;
     *out_dcf_synced   = false;
     *out_clean_warn   = false;
+    if (out_commit_ticks) *out_commit_ticks = 0u;
+    if (out_del_ticks)    *out_del_ticks    = 0u;
 
-    /* Phase 1: Flush RAM-staged JPEG to "A:\S9HDR_J.TMP" & validate all temporary outputs */
+    uint64_t t_commit0 = s9_aarch64_read_cntvct();
+
+    /* Phase 1: Flush RAM-staged JPEG to same-folder S9HDR_J.TMP & validate all temporary outputs */
     if (do_jpg) {
         if (jpg_in_ram) {
             /* Note: s9_jpeg_fuse_streams pads MPF JPEGs with <=511 zero bytes to a 512B sector boundary! */
@@ -2935,27 +3074,27 @@ static int commit_dcim_outputs_and_cleanup(uint16_t folder,
                 g_ram_stage.base[0] != 0xFFu || g_ram_stage.base[1] != 0xD8u ||
                 g_ram_stage.base[eoi_end - 2u] != 0xFFu ||
                 g_ram_stage.base[eoi_end - 1u] != 0xD9u) {
-                if (do_rw2) venus_delete_file_if_supported("A:\\S9HDR_O.TMP");
+                if (do_rw2) venus_delete_file_if_supported(g_tmp_rw2_path);
                 return S9_ERR_IO;
             }
-            int wrc = venus_write_mem_to_sd("A:\\S9HDR_J.TMP", g_ram_stage.base, g_ram_stage.len);
+            int wrc = venus_write_mem_to_sd(g_tmp_jpg_path, g_ram_stage.base, g_ram_stage.len);
             if (wrc != S9_OK) {
-                venus_delete_file_if_supported("A:\\S9HDR_J.TMP");
-                if (do_rw2) venus_delete_file_if_supported("A:\\S9HDR_O.TMP");
+                venus_delete_file_if_supported(g_tmp_jpg_path);
+                if (do_rw2) venus_delete_file_if_supported(g_tmp_rw2_path);
                 return wrc;
             }
             *io_jpg_out_bytes = (int64_t)g_ram_stage.len;
         }
-        if (*io_jpg_out_bytes < 256 || !venus_file_exists("A:\\S9HDR_J.TMP")) {
-            venus_delete_file_if_supported("A:\\S9HDR_J.TMP");
-            if (do_rw2) venus_delete_file_if_supported("A:\\S9HDR_O.TMP");
+        if (*io_jpg_out_bytes < 256 || !venus_file_exists(g_tmp_jpg_path)) {
+            venus_delete_file_if_supported(g_tmp_jpg_path);
+            if (do_rw2) venus_delete_file_if_supported(g_tmp_rw2_path);
             return S9_ERR_IO;
         }
     }
     if (do_rw2) {
-        if (rw2_out_bytes < 512 || !venus_file_exists("A:\\S9HDR_O.TMP")) {
-            venus_delete_file_if_supported("A:\\S9HDR_O.TMP");
-            if (do_jpg) venus_delete_file_if_supported("A:\\S9HDR_J.TMP");
+        if (rw2_out_bytes < 512 || !venus_file_exists(g_tmp_rw2_path)) {
+            venus_delete_file_if_supported(g_tmp_rw2_path);
+            if (do_jpg) venus_delete_file_if_supported(g_tmp_jpg_path);
             return S9_ERR_IO;
         }
     }
@@ -3012,18 +3151,21 @@ static int commit_dcim_outputs_and_cleanup(uint16_t folder,
         }
     }
 
-    /* Phase 3: Commit temporary HDR files into final DCF slot 3 & verify on SD */
+    /* Phase 3: Commit same-folder temporary HDR files into final DCF slot 3 & verify on SD */
     if (do_rw2) {
-        rc = venus_commit_tmp_to_final("A:\\S9HDR_O.TMP", g_live_rw2_out, NULL);
+        rc = venus_commit_tmp_to_final(g_tmp_rw2_path, g_live_rw2_out, NULL);
         if (rc != S9_OK) goto rollback_backups;
         rw2_committed = true;
     }
     if (do_jpg) {
         const s9_jpeg_mpf_patch_t *patch_opt = jpg_in_ram ? NULL : &g_jpeg_stats.mpf_patch;
-        rc = venus_commit_tmp_to_final("A:\\S9HDR_J.TMP", g_live_jpg_out, patch_opt);
+        rc = venus_commit_tmp_to_final(g_tmp_jpg_path, g_live_jpg_out, patch_opt);
         if (rc != S9_OK) goto rollback_backups;
         jpg_committed = true;
     }
+
+    uint64_t t_del0 = s9_aarch64_read_cntvct();
+    if (out_commit_ticks) *out_commit_ticks = t_del0 - t_commit0;
 
     /* Phase 4: Final outputs verified! Now clean up temporary slot-3 backups & unused originals */
     uint32_t del_ok = 0u;
@@ -3038,6 +3180,8 @@ static int commit_dcim_outputs_and_cleanup(uint16_t folder,
             }
         }
     }
+    uint64_t t_del1 = s9_aarch64_read_cntvct();
+    g_del_bak_ticks = t_del1 - t_del0;
 
     bool can_sync_moved = venus_dcf_sync_ready();
     uint32_t dcf_sem = venus_dcf_lock();
@@ -3069,7 +3213,12 @@ static int commit_dcim_outputs_and_cleanup(uint16_t folder,
             del_ok += 1u;
         }
     }
+    uint64_t t_del2 = s9_aarch64_read_cntvct();
+    g_del_dcf_ticks = t_del2 - t_del1;
     venus_dcf_unlock(dcf_sem, dcf_synced);
+    uint64_t t_del3 = s9_aarch64_read_cntvct();
+    g_dcf_cmt_ticks = t_del3 - t_del2;
+    if (out_del_ticks) *out_del_ticks = t_del3 - t_del0;
 
     *out_del_ok       = del_ok;
     *out_del_expected = del_exp;
@@ -3078,6 +3227,7 @@ static int commit_dcim_outputs_and_cleanup(uint16_t folder,
     return S9_OK;
 
 rollback_backups:
+    if (out_commit_ticks) *out_commit_ticks = s9_aarch64_read_cntvct() - t_commit0;
     if (rw2_committed) {
         venus_delete_file_if_supported(g_live_rw2_out);
     }
@@ -3094,8 +3244,8 @@ rollback_backups:
     }
     /* Only remove .TMP staging files once 100% of originals are verified back in place */
     if (all_restored) {
-        venus_delete_file_if_supported("A:\\S9HDR_O.TMP");
-        venus_delete_file_if_supported("A:\\S9HDR_J.TMP");
+        venus_delete_file_if_supported(g_tmp_rw2_path);
+        venus_delete_file_if_supported(g_tmp_jpg_path);
     }
     return (rc != S9_OK) ? rc : S9_ERR_IO;
 }
@@ -3235,7 +3385,7 @@ static bool fuse_latest_dcim_bracket(bool manual_request) {
             }
             str_buf_t sb;
             sb_init(&sb, g_log_buf, sizeof(g_log_buf));
-            sb_str(&sb, "S9HDR v0.1.0 (DC-S9 FW 0210)\r\nMODE=ABORT_INCOMPLETE_MEDIA\r\n");
+            sb_str(&sb, "S9HDR v" S9HDR_VERSION_STRING " (DC-S9 FW 0210)\r\nMODE=ABORT_INCOMPLETE_MEDIA\r\n");
             sb_str(&sb, "KEEP_RW2="); sb_u64(&sb, g_menu.cfg.keep_rw2 ? 1u : 0u);
             sb_str(&sb, " ANY_RW2="); sb_u64(&sb, any_rw2 ? 1u : 0u);
             sb_str(&sb, " ALL_RW2="); sb_u64(&sb, all_cands_rw2 ? 1u : 0u);
@@ -3316,6 +3466,13 @@ static bool fuse_latest_dcim_bracket(bool manual_request) {
 
     build_dcim_jpg_path(g_live_jpg_out, sizeof(g_live_jpg_out), folder, last_num, last_pfx);
     build_dcim_rw2_path(g_live_rw2_out, sizeof(g_live_rw2_out), folder, last_num, last_pfx);
+    build_dcim_tmp_path(g_tmp_rw2_path, sizeof(g_tmp_rw2_path), folder, "S9HDR_O.TMP");
+    build_dcim_tmp_path(g_tmp_jpg_path, sizeof(g_tmp_jpg_path), folder, "S9HDR_J.TMP");
+    g_rename_fallbacks = 0u;
+    g_jpg_preloaded_cnt = 0u;
+    g_del_bak_ticks = 0u;
+    g_del_dcf_ticks = 0u;
+    g_dcf_cmt_ticks = 0u;
 
     bool save_orig = (g_menu.cfg.save_originals != 0u);
 
@@ -3334,13 +3491,27 @@ static bool fuse_latest_dcim_bracket(bool manual_request) {
                       g_cand_jpg[idx[i]], strlen(g_cand_jpg[idx[i]]));
     }
 
-    /* Clean any stale root .TMP staging artifacts before synthesis */
-    if (do_rw2) venus_delete_file_if_supported("A:\\S9HDR_O.TMP");
-    if (do_jpg) venus_delete_file_if_supported("A:\\S9HDR_J.TMP");
+    /* Clean any stale .TMP staging artifacts (both same-directory and legacy root) */
+    if (do_rw2) {
+        venus_delete_file_if_supported(g_tmp_rw2_path);
+        venus_delete_file_if_supported("A:\\S9HDR_O.TMP");
+    }
+    if (do_jpg) {
+        venus_delete_file_if_supported(g_tmp_jpg_path);
+        venus_delete_file_if_supported("A:\\S9HDR_J.TMP");
+    }
 
     int rc = S9_OK;
-    bool have_raw_shifts = false;
+    bool have_jpg_exact_shifts = false;
+    s9_align_offset_t jpg_exact_shifts[3];
+    memset(jpg_exact_shifts, 0, sizeof(jpg_exact_shifts));
     bool jpg_in_ram = false;
+    bool jpg_used_ram = false;
+    uint64_t jpg_ticks = 0u;
+    uint64_t jpg_rd_ticks = 0u;
+    uint64_t rw2_ticks = 0u;
+    uint64_t commit_ticks = 0u;
+    uint64_t del_ticks = 0u;
     int64_t rw2_out_bytes = 0;
     int64_t jpg_out_bytes = 0;
     size_t jpg_peak_heap = 0u;
@@ -3350,7 +3521,7 @@ static bool fuse_latest_dcim_bracket(bool manual_request) {
     memset(&g_fuse_stats, 0, sizeof(g_fuse_stats));
     memset(&g_jpeg_stats, 0, sizeof(g_jpeg_stats));
 
-    /* Estimate live BIS/Gyro priors up front so BOTH RW2 (ALIGN_MODE=GYRO) and JPG can use them! */
+    /* Estimate live BIS/Gyro priors up front so BOTH JPG and RW2 can use them! */
     bool have_gyro = (g_menu.cfg.align_pref != (uint8_t)S9_HDR_ALIGN_OFF &&
                       estimate_burst_gyro_priors(g_live_jpg_in[0],
                                                  have_all_jpg ? g_live_jpg_in[1] : "",
@@ -3358,40 +3529,89 @@ static bool fuse_latest_dcim_bracket(bool manual_request) {
                                                  g_gyro_priors));
     g_bis_count = 0u;
 
-    /* Step 1: Optional 14-bit V8 HDR RAW synthesis -> always staged to "A:\S9HDR_O.TMP" first */
-    if (do_rw2) {
+    /*
+     * Step 1: Run Mertens Multi-Scale LUT-HDR JPEG synthesis FIRST when enabled.
+     *         Its static-locked 1:1 shifts (when L-size 1:1 sensor pitch) are reused directly
+     *         by RW2 V8 synthesis, skipping the entire 3-frame V8 alignment decode (~25% of RW2 time)!
+     */
+    if (do_jpg) {
         g_prog_pct_lo = 4u;
-        g_prog_pct_hi = do_jpg ? 74u : 94u;
-        rc = execute_three_frame_fuse(g_live_rw2_in[0], g_live_rw2_in[1], g_live_rw2_in[2],
-                                      "A:\\S9HDR_O.TMP", NULL,
-                                      use_manual ? g_manual_evs : NULL,
-                                      have_gyro ? g_gyro_priors : NULL,
-                                      S9_OK);
-        if (rc == S9_OK) {
-            have_raw_shifts = true;
-            rw2_out_bytes = g_out_ctx.total_written;
-        } else {
-            venus_delete_file_if_supported("A:\\S9HDR_O.TMP");
-        }
-    }
-
-    /* Step 2: Mertens Multi-Scale LUT-HDR JPEG synthesis (staged in DRAM or "A:\S9HDR_J.TMP") */
-    if (rc == S9_OK && do_jpg) {
-        g_prog_pct_lo = do_rw2 ? 76u : 6u;
-        g_prog_pct_hi = 94u;
+        g_prog_pct_hi = do_rw2 ? 30u : 94u;
         g_menu.jpg_pct = 3u;
         update_osd_hud_progress(g_prog_pct_lo);
         rc = execute_three_jpeg_fuse(g_live_jpg_in[0], g_live_jpg_in[1], g_live_jpg_in[2],
-                                     "A:\\S9HDR_J.TMP",
-                                     have_raw_shifts ? g_fuse_stats.offsets : NULL,
-                                     (!have_raw_shifts && have_gyro) ? g_gyro_priors : NULL,
+                                     g_tmp_jpg_path,
+                                     NULL,
+                                     have_gyro ? g_gyro_priors : NULL,
                                      6000u,
                                      &jpg_in_ram,
                                      &jpg_peak_heap,
                                      &jpg_out_bytes);
+        if (rc == S9_OK && jpg_in_ram) jpg_used_ram = true;
+        if (rc == S9_OK && do_rw2) {
+            /* Flush DRAM-staged JPEG to same-folder S9HDR_J.TMP before RW2 reuses ram_stage_buf */
+            if (jpg_in_ram) {
+                size_t eoi_end = g_ram_stage.len;
+                while (eoi_end > 2u && (g_ram_stage.len - eoi_end) < 512u &&
+                       g_ram_stage.base[eoi_end - 1u] == 0x00u) {
+                    eoi_end -= 1u;
+                }
+                if (!g_ram_stage.base || g_ram_stage.len < 256u || eoi_end < 4u ||
+                    g_ram_stage.base[0] != 0xFFu || g_ram_stage.base[1] != 0xD8u ||
+                    g_ram_stage.base[eoi_end - 2u] != 0xFFu ||
+                    g_ram_stage.base[eoi_end - 1u] != 0xD9u) {
+                    rc = S9_ERR_IO;
+                } else {
+                    rc = venus_write_mem_to_sd(g_tmp_jpg_path, g_ram_stage.base, g_ram_stage.len);
+                    if (rc == S9_OK) {
+                        jpg_out_bytes = (int64_t)g_ram_stage.len;
+                        jpg_in_ram = false;
+                        /* MPF + Ultra HDR XMP were already patched in-place via ram_stage_seek */
+                        g_jpeg_stats.mpf_patch.valid = false;
+                    }
+                }
+            }
+            if (rc == S9_OK) {
+                g_menu.jpg_pct = 100u;
+                uint32_t eff_w = (g_jpeg_stats.height * 3u > g_jpeg_stats.width * 2u)
+                                     ? (g_jpeg_stats.height * 3u / 2u)
+                                     : g_jpeg_stats.width;
+                if (eff_w >= 5800u && g_menu.cfg.align_pref != (uint8_t)S9_HDR_ALIGN_OFF) {
+                    for (int k = 0; k < 3; ++k) {
+                        jpg_exact_shifts[k].dx = s9_align_snap_even(g_jpeg_stats.shifts[k].dx);
+                        jpg_exact_shifts[k].dy = s9_align_snap_even(g_jpeg_stats.shifts[k].dy);
+                        jpg_exact_shifts[k].confidence = 1.0f;
+                    }
+                    have_jpg_exact_shifts = true;
+                }
+            }
+        }
+        jpg_ticks = s9_aarch64_read_cntvct() - t_tick0;
+        jpg_rd_ticks = g_io_stats.read_ticks;
         if (rc != S9_OK) {
-            venus_delete_file_if_supported("A:\\S9HDR_J.TMP");
-            if (do_rw2) venus_delete_file_if_supported("A:\\S9HDR_O.TMP");
+            venus_delete_file_if_supported(g_tmp_jpg_path);
+        }
+    }
+
+    /* Step 2: Optional 14-bit V8 HDR RAW synthesis -> staged in same DCIM folder for fast rename */
+    if (rc == S9_OK && do_rw2) {
+        uint64_t t_rw2_0 = s9_aarch64_read_cntvct();
+        g_prog_pct_lo = do_jpg ? 32u : 4u;
+        g_prog_pct_hi = 94u;
+        g_menu.rw2_pct = 3u;
+        update_osd_hud_progress(g_prog_pct_lo);
+        rc = execute_three_frame_fuse(g_live_rw2_in[0], g_live_rw2_in[1], g_live_rw2_in[2],
+                                      g_tmp_rw2_path, NULL,
+                                      use_manual ? g_manual_evs : NULL,
+                                      have_gyro ? g_gyro_priors : NULL,
+                                      have_jpg_exact_shifts ? jpg_exact_shifts : NULL,
+                                      S9_OK);
+        rw2_ticks = s9_aarch64_read_cntvct() - t_rw2_0;
+        if (rc == S9_OK) {
+            rw2_out_bytes = g_out_ctx.total_written;
+        } else {
+            venus_delete_file_if_supported(g_tmp_rw2_path);
+            if (do_jpg) venus_delete_file_if_supported(g_tmp_jpg_path);
         }
     }
 
@@ -3404,7 +3624,8 @@ static bool fuse_latest_dcim_bracket(bool manual_request) {
         update_osd_hud_progress(96u);
         rc = commit_dcim_outputs_and_cleanup(folder, chron, do_rw2, do_jpg, save_orig,
                                              jpg_in_ram, rw2_out_bytes, &jpg_out_bytes,
-                                             &del_ok_cnt, &del_exp_cnt, &dcf_synced, &clean_warn);
+                                             &del_ok_cnt, &del_exp_cnt, &dcf_synced, &clean_warn,
+                                             &commit_ticks, &del_ticks);
     }
 
     g_dcim_batch_active = false;
@@ -3435,21 +3656,43 @@ static bool fuse_latest_dcim_bracket(bool manual_request) {
                               : (clean_warn ? "PARTIAL_CLEANUP_WARN\r\n" : "OK\r\n");
         str_buf_t sb;
         sb_init(&sb, g_log_buf, sizeof(g_log_buf));
-        sb_str(&sb, "S9HDR v0.1.0 (DC-S9 FW 0210)\r\n");
+        sb_str(&sb, "S9HDR v" S9HDR_VERSION_STRING " (DC-S9 FW 0210)\r\n");
         sb_str(&sb, "MODE="); sb_str(&sb, mode_name);
         sb_str(&sb, "RAW14_CFG="); sb_u64(&sb, g_menu.cfg.raw14_en);
         sb_str(&sb, " RAW14_HW="); sb_u64(&sb, g_state.raw14_status);
         sb_str(&sb, " AEB_HW=");   sb_u64(&sb, g_state.aeb_hw_state);
+        sb_str(&sb, " FAST_FUSE="); sb_u64(&sb, g_menu.cfg.fast_fuse ? 1u : 0u);
+        sb_str(&sb, " ULTRA_HDR="); sb_u64(&sb, g_menu.cfg.ultra_hdr ? 1u : 0u);
         if (do_jpg) {
             sb_str(&sb, " SMP_JPG="); sb_u64(&sb, g_jpeg_stats.smp_workers_used ? g_jpeg_stats.smp_workers_used : 1u);
+            if (g_jpeg_stats.gainmap_bytes > 0u) {
+                sb_str(&sb, " GM_BYTES="); sb_u64(&sb, g_jpeg_stats.gainmap_bytes);
+            }
         }
         if (do_rw2) {
             sb_str(&sb, " SMP_RW2="); sb_u64(&sb, g_fuse_stats.smp_workers_used ? g_fuse_stats.smp_workers_used : 1u);
         }
         sb_str(&sb, "\r\n");
         if (do_jpg) {
-            sb_str(&sb, "RAM_STAGE="); sb_str(&sb, jpg_in_ram ? "YES\r\n" : "SD_FALLBACK\r\n");
+            sb_str(&sb, "RAM_STAGE="); sb_str(&sb, jpg_used_ram ? "YES" : "SD_FALLBACK");
+            sb_str(&sb, " JPG_PRELOAD="); sb_u64(&sb, g_jpg_preloaded_cnt);
+            sb_str(&sb, " JPG_TICKS="); sb_u64(&sb, jpg_ticks);
+            sb_str(&sb, " JPG_RD="); sb_u64(&sb, jpg_rd_ticks);
+            if (do_rw2) {
+                sb_str(&sb, " RW2_TICKS="); sb_u64(&sb, rw2_ticks);
+            }
+            sb_str(&sb, "\r\n");
+        } else if (do_rw2) {
+            sb_str(&sb, "RW2_TICKS="); sb_u64(&sb, rw2_ticks);
+            sb_str(&sb, "\r\n");
         }
+        sb_str(&sb, "COMMIT_TICKS="); sb_u64(&sb, commit_ticks);
+        sb_str(&sb, " DEL_TICKS="); sb_u64(&sb, del_ticks);
+        sb_str(&sb, " DEL_BAK="); sb_u64(&sb, g_del_bak_ticks);
+        sb_str(&sb, " DEL_DCF="); sb_u64(&sb, g_del_dcf_ticks);
+        sb_str(&sb, " DCF_CMT="); sb_u64(&sb, g_dcf_cmt_ticks);
+        sb_str(&sb, " REN_FB="); sb_u64(&sb, g_rename_fallbacks);
+        sb_str(&sb, "\r\n");
         sb_str(&sb, "SAVE_ORIGINALS="); sb_u64(&sb, save_orig ? 1u : 0u);
         sb_str(&sb, " KEEP_RW2="); sb_u64(&sb, do_rw2 ? 1u : 0u);
         sb_str(&sb, " CFG_KEEP_RW2="); sb_u64(&sb, g_menu.cfg.keep_rw2 ? 1u : 0u);
@@ -3572,7 +3815,7 @@ void s9_venus_job_c(void) {
                              : (g_cfg.mode_fuse ? "RESIDENT_HDR\r\n" : "MENU\r\n");
         str_buf_t sb;
         sb_init(&sb, g_log_buf, sizeof(g_log_buf));
-        sb_str(&sb, "S9HDR v0.1.0 (DC-S9 FW 0210)\r\n");
+        sb_str(&sb, "S9HDR v" S9HDR_VERSION_STRING " (DC-S9 FW 0210)\r\n");
         sb_str(&sb, "MODE="); sb_str(&sb, mode_tag);
         sb_str(&sb, "MENU_HOOK="); sb_str(&sb, g_state.key_hook_installed ? "INSTALLED\r\n" : "SKIPPED\r\n");
         sb_str(&sb, "HDR_MODE="); sb_u64(&sb, g_menu.cfg.mode);
@@ -3605,7 +3848,7 @@ void s9_venus_job_c(void) {
     }
 
     (void)execute_three_frame_fuse(g_cfg.in_path[0], g_cfg.in_path[1], g_cfg.in_path[2],
-                                   g_cfg.out_path, NULL, NULL, NULL, st_rc);
+                                   g_cfg.out_path, NULL, NULL, NULL, NULL, st_rc);
     g_state.boot_done = 1u;
     g_state.fuse_busy = 0u;
     g_state.job_state = 2u;

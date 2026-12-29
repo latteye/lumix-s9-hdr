@@ -3,7 +3,7 @@
 Build & package DC-S9 FW 0210 SD-card autostart pack (wlxz-v/latent-venus State 8):
   - sd_root/S9HDR.DAT : Freestanding AArch64 Cortex-A53 resident payload @ 0x11E5B6000
   - sd_root/S9AUTO.BIN: S9C1 <= 2016 B PIC loader with 6 FW 0210 anchors + FNV-1a32 guard
-  - sd_root/S9HDR.CFG : Safe default configuration (MODE=CHECK; optional MODE=FUSE)
+  - sd_root/S9HDR.CFG : Safe default configuration (MODE=MENU; HDR_MODE=OFF)
   - sd_root/build_manifest.json : SHA-256, FNV-1a32, sizes, and memory bounds
 """
 
@@ -142,10 +142,19 @@ def compile_s9hdr_dat(zig: str) -> tuple[bytes, dict]:
         f"-I{REPO_ROOT / 'platform' / 'venus' / 'freestanding_inc'}",
     ]
 
+    cold_size_sources = {
+        "s9_venus_main.c",
+        "s9_hdr_menu.c",
+        "s9_venus_io.c",
+        "rw2_parser.c",
+        "io_stdio.c",
+    }
+
     objs = []
     for src in sources:
         obj = BUILD_DIR / (src.stem + ".o")
-        cmd = [zig, "cc"] + common_flags
+        opt_flag = "-Os" if src.name in cold_size_sources else "-O2"
+        cmd = [zig, "cc", opt_flag] + [f for f in common_flags if f != "-O2"]
         if src.suffix == ".c":
             cmd += ["-std=c11"]
         cmd += ["-c", str(src), "-o", str(obj)]
@@ -446,7 +455,7 @@ str_dat_path:
 def write_default_cfg() -> bytes:
     cfg = (
         "# LUMIX DC-S9 In-Camera HDR Configuration (FW 0210)\r\n"
-        "# Default v0.1.0: MODE=MENU (press Delete+Q in Live View to open HDR menu).\r\n"
+        "# Default: MODE=MENU (press Delete+Q in Live View to open HDR menu).\r\n"
         "# Conservative safety defaults: HDR_MODE=OFF, SAVE_ORIGINALS=1, AUTO_AEB=0.\r\n"
         "# Optional read-only diagnostics: set MODE=CHECK to run a zero-hook self-test.\r\n"
         "MODE=MENU\r\n"
@@ -466,7 +475,10 @@ def write_default_cfg() -> bytes:
 
 
 def build_release_zip(s9auto_bytes: bytes, dat_bytes: bytes, cfg_bytes: bytes) -> Path:
-    zip_path = SD_ROOT / "lumix-s9-hdr-v0.1.0-fw0210.zip"
+    header = REPO_ROOT / "include" / "s9hdr" / "s9hdr.h"
+    version, = (line.split('"')[1] for line in header.read_text(encoding="utf-8").splitlines()
+                if line.startswith("#define S9HDR_VERSION_STRING "))
+    zip_path = SD_ROOT / f"lumix-s9-hdr-v{version}-fw0210.zip"
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for arcname, payload in (
             ("S9AUTO.BIN", s9auto_bytes),

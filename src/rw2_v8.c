@@ -88,7 +88,7 @@ typedef struct s9_v8_decoder {
 
     uint32_t num_symbols;
     s9_v8_symbol_t symbols[S9_V8_MAX_SYMBOLS];
-    /* Packed 12-bit LUT: low byte = bitcount (0=invalid, 1..12=len, 0xFF=fallback), high byte = diff_cat */
+    /* Low byte = code + residual length (0 invalid, 0xFF fallback); high byte = diff_cat. */
     uint16_t lut_packed[S9_V8_LUT_SIZE];
 
     uint32_t num_strips;
@@ -255,17 +255,16 @@ static int v8_decode_strip_row_pair(s9_v8_decoder_t *dec, s9_v8_strip_t *s) {
                         buf_pos += 4u; \
                     } \
                     uint16_t pk_ = lut_packed[(bit_acc >> (nbits - (int)S9_V8_LUT_BITS)) & (S9_V8_LUT_SIZE - 1u)]; \
-                    uint32_t cl_ = (uint32_t)(pk_ & 0xFFu); \
-                    if ((uint32_t)(cl_ - 1u) >= S9_V8_LUT_BITS) goto BAIL_LBL; \
+                    uint32_t total_ = (uint32_t)(pk_ & 0xFFu); \
+                    if ((uint32_t)(total_ - 1u) >= S9_V8_LUT_BITS + 16u) goto BAIL_LBL; \
                     uint32_t cat_ = (uint32_t)(pk_ >> 8); \
-                    nbits -= (int)(cl_ + cat_); \
-                    uint32_t msk_ = (1u << cat_) - 1u; \
+                    nbits -= (int)total_; \
+                    uint32_t one_ = 1u << cat_; \
+                    uint32_t msk_ = one_ - 1u; \
                     uint32_t raw_ = (uint32_t)(bit_acc >> nbits) & msk_; \
-                    uint32_t hlf_ = (1u << cat_) >> 1; \
+                    uint32_t hlf_ = one_ >> 1; \
                     int32_t d_ = (raw_ < hlf_) ? ((int32_t)raw_ - (int32_t)msk_) : (int32_t)raw_; \
-                    int32_t nv_ = (PVAR) + d_; \
-                    if ((uint32_t)nv_ > 65535u) nv_ = (nv_ < 0) ? 0 : 65535; \
-                    (PVAR) = nv_; \
+                    (PVAR) += d_; \
                 } while (0)
 
                 V8_FAST_CHAN(p0, v8_slow_blk);
@@ -273,6 +272,13 @@ static int v8_decode_strip_row_pair(s9_v8_decoder_t *dec, s9_v8_strip_t *s) {
                 V8_FAST_CHAN(p2, v8_slow_blk);
                 V8_FAST_CHAN(p3, v8_slow_blk);
                 #undef V8_FAST_CHAN
+
+                if (((uint32_t)(p0 | p1 | p2 | p3)) > 65535u) {
+                    if ((uint32_t)p0 > 65535u) p0 = (p0 < 0) ? 0 : 65535;
+                    if ((uint32_t)p1 > 65535u) p1 = (p1 < 0) ? 0 : 65535;
+                    if ((uint32_t)p2 > 65535u) p2 = (p2 < 0) ? 0 : 65535;
+                    if ((uint32_t)p3 > 65535u) p3 = (p3 < 0) ? 0 : 65535;
+                }
 
                 pred[0] = p0; pred[1] = p1; pred[2] = p2; pred[3] = p3;
                 row0[bx * 2u + 0u] = (uint16_t)p0;
@@ -313,8 +319,8 @@ static int v8_decode_strip_row_pair(s9_v8_decoder_t *dec, s9_v8_strip_t *s) {
 
             uint32_t top12 = (uint32_t)((bit_acc >> (nbits - (int)S9_V8_LUT_BITS)) & (S9_V8_LUT_SIZE - 1u));
             uint16_t pk = lut_packed[top12];
-            uint8_t cl = (uint8_t)(pk & 0xFFu);
             uint8_t cat = (uint8_t)(pk >> 8);
+            uint8_t cl = (uint8_t)((pk & 0xFFu) - cat);
 
             if (cl == 0xFFu) {
                 /* Rare >12-bit symbol fallback (up to 16 bits) */
@@ -448,26 +454,18 @@ int s9_v8_open(struct s9_v8_decoder **out_dec, s9_io_t *io,
         dec->symbols[i].mask = (uint16_t)(0xFFFFu << (16u - len));
     }
 
-    /* Populate 12-bit direct LUT preserving Panasonic first-match symbol priority */
-    for (uint32_t li = 0; li < S9_V8_LUT_SIZE; ++li) {
-        uint16_t probe = (uint16_t)(li << (16u - S9_V8_LUT_BITS));
-        uint16_t probe_mask = (uint16_t)((0xFFFFu << (16u - S9_V8_LUT_BITS)) & 0xFFFFu);
-        uint8_t llen = 0, lcat = 0;
-        for (uint32_t si = 0; si < num_sym; ++si) {
-            if (dec->symbols[si].bitcount <= S9_V8_LUT_BITS) {
-                if ((probe & dec->symbols[si].mask) == dec->symbols[si].shifted_code) {
-                    llen = dec->symbols[si].bitcount;
-                    lcat = dec->symbols[si].diff_cat;
-                    break;
-                }
-            } else {
-                if ((dec->symbols[si].shifted_code & probe_mask) == probe) {
-                    llen = 0xFFu;
-                    break;
-                }
-            }
+    /* Fill whole prefix ranges in reverse priority; calloc leaves invalid codes zero. */
+    for (uint32_t i = num_sym; i-- > 0u;) {
+        uint32_t first = dec->symbols[i].shifted_code >> (16u - S9_V8_LUT_BITS);
+        uint32_t len = dec->symbols[i].bitcount;
+        if (len > S9_V8_LUT_BITS) {
+            dec->lut_packed[first] = 0xFFu;
+        } else {
+            uint32_t count = 1u << (S9_V8_LUT_BITS - len);
+            /* Low byte includes the residual bits, so the next lookup can start immediately. */
+            uint16_t packed = (uint16_t)((i << 8) | (len + i));
+            for (uint32_t j = 0; j < count; ++j) dec->lut_packed[first + j] = packed;
         }
-        dec->lut_packed[li] = (uint16_t)(((uint16_t)lcat << 8) | (uint16_t)llen);
     }
 
     /* 2. Parse strip byte offsets (0x0044), line offsets (0x0045), bit sizes (0x0046), widths (0x0047), heights (0x0048) */
@@ -645,8 +643,8 @@ typedef struct s9_v8_rw2_writer {
     uint32_t file_size_tag_off; /* IFD0[0x0064] -> subtag 0x0122 inline u32 offset */
 
     uint32_t num_symbols;
-    uint8_t sym_len[S9_V8_MAX_SYMBOLS];
-    uint16_t sym_code[S9_V8_MAX_SYMBOLS];
+    uint8_t total_len[S9_V8_MAX_SYMBOLS];
+    uint32_t prefix[S9_V8_MAX_SYMBOLS];
 
     uint32_t num_strips;
     s9_v8_strip_rect_t rects[S9_V8_MAX_STRIPS];
@@ -713,14 +711,20 @@ static int v8w_pad_to_align(s9_v8_rw2_writer_t *w, uint32_t align) {
 }
 
 static inline uint32_t v8_diff_category(uint32_t abs_diff) {
+#if defined(__aarch64__)
+    uint32_t lz;
+    __asm__("clz %w0, %w1" : "=r"(lz) : "r"(abs_diff));
+    return 32u - lz;
+#elif defined(__GNUC__) || defined(__clang__)
     if (abs_diff == 0u) return 0u;
-#if defined(__GNUC__) || defined(__clang__)
     return 32u - (uint32_t)__builtin_clz(abs_diff);
 #elif defined(_MSC_VER)
+    if (abs_diff == 0u) return 0u;
     unsigned long idx = 0;
     _BitScanReverse(&idx, abs_diff);
     return (uint32_t)idx + 1u;
 #else
+    if (abs_diff == 0u) return 0u;
     uint32_t cat = 0;
     while (abs_diff > 0) {
         abs_diff >>= 1;
@@ -813,8 +817,8 @@ static int v8_rw2_writer_open_impl(struct s9_v8_rw2_writer **out_w,
             s9_v8_rw2_writer_close(w, alloc);
             return S9_ERR_FORMAT;
         }
-        w->sym_len[i] = (uint8_t)len;
-        w->sym_code[i] = code;
+        w->total_len[i] = (uint8_t)(len + i);
+        w->prefix[i] = (uint32_t)code << i;
     }
 
     /* Read strip offsets (0x0044), coordinates (0x0045), widths (0x0047), heights (0x0048) */
@@ -1095,18 +1099,60 @@ int s9_v8_rw2_writer_write_pair(struct s9_v8_rw2_writer *w,
     uint32_t blocks = w->rects[w->active_strip].width >> 1;
     uint16_t first_pred[4] = {0, 0, 0, 0};
 
-    const uint8_t *sym_len = w->sym_len;
-    const uint16_t *sym_code = w->sym_code;
+    const uint8_t *total_len = w->total_len;
+    const uint32_t *prefix = w->prefix;
     const uint32_t num_symbols = w->num_symbols;
     uint8_t *io_buf = w->io_buf;
     const size_t io_buf_cap = w->io_buf_cap;
     size_t buf_pos = w->buf_pos;
     uint64_t bit_acc = w->bit_acc;
     int nbits = w->nbits;
-    uint64_t strip_total_bits = w->strip_total_bits;
     uint16_t pred[4] = { w->pred[0], w->pred[1], w->pred[2], w->pred[3] };
 
     for (uint32_t bx = 0; bx < blocks; ++bx) {
+        /*
+         * Fast interior 2x2 block encoder (>99.5% of blocks):
+         *   When bx >= 1, num_symbols >= 17 (covers all uint16 diffs 0..65535), and
+         *   >= 16 bytes remain in io_buf, unroll all 4 Bayer channels with zero per-pixel
+         *   bounds checks, zero per-pixel bit-count adds, and branchless category/payload.
+         */
+        if (bx >= 1u && num_symbols >= 17u && buf_pos + 16u <= io_buf_cap) {
+            uint16_t p0 = pred[0], p1 = pred[1], p2 = pred[2], p3 = pred[3];
+            while (bx < blocks && buf_pos + 16u <= io_buf_cap) {
+                const uint16_t x0 = strip_row0[bx * 2u + 0u];
+                const uint16_t x1 = strip_row1[bx * 2u + 0u];
+                const uint16_t x2 = strip_row0[bx * 2u + 1u];
+                const uint16_t x3 = strip_row1[bx * 2u + 1u];
+
+                #define V8W_FAST_CHAN(PX, PVAR) do { \
+                    int32_t diff_ = (int32_t)(PX) - (int32_t)(PVAR); \
+                    (PVAR) = (PX); \
+                    uint32_t ad_ = (diff_ < 0) ? (uint32_t)(-diff_) : (uint32_t)diff_; \
+                    uint32_t cat_ = v8_diff_category(ad_); \
+                    int tot_ = (int)total_len[cat_]; \
+                    uint32_t neg_ = (uint32_t)(-(int32_t)(diff_ < 0)); \
+                    uint32_t pay_ = (uint32_t)diff_ + (neg_ & ((1u << cat_) - 1u)); \
+                    bit_acc = (bit_acc << tot_) | (uint64_t)(prefix[cat_] | pay_); \
+                    nbits += tot_; \
+                    if (nbits >= 32) { \
+                        nbits -= 32; \
+                        v8_wr32le(io_buf + buf_pos, v8_rbit32((uint32_t)(bit_acc >> nbits))); \
+                        buf_pos += 4u; \
+                    } \
+                } while (0)
+
+                V8W_FAST_CHAN(x0, p0);
+                V8W_FAST_CHAN(x1, p1);
+                V8W_FAST_CHAN(x2, p2);
+                V8W_FAST_CHAN(x3, p3);
+                #undef V8W_FAST_CHAN
+
+                bx++;
+            }
+            pred[0] = p0; pred[1] = p1; pred[2] = p2; pred[3] = p3;
+            if (bx >= blocks) break;
+        }
+
         uint16_t px[4];
         px[0] = strip_row0[bx * 2u + 0u];
         px[1] = strip_row1[bx * 2u + 0u];
@@ -1123,7 +1169,6 @@ int s9_v8_rw2_writer_write_pair(struct s9_v8_rw2_writer *w,
                 w->buf_pos = buf_pos;
                 w->bit_acc = bit_acc;
                 w->nbits = nbits;
-                w->strip_total_bits = strip_total_bits;
                 return S9_ERR_RANGE;
             }
 
@@ -1131,20 +1176,13 @@ int s9_v8_rw2_writer_write_pair(struct s9_v8_rw2_writer *w,
              * Combine Huffman symbol (<=16 bits) + diff payload (<=16 bits) in one shift.
              * nbits < 32 before append -> nbits <= 63 after append (zero overflow).
              */
-            int sl = (int)sym_len[cat];
-            uint32_t code = (uint32_t)sym_code[cat];
-            int tot_bits = sl + (int)cat;
-            uint32_t combined = code;
-            if (cat > 0) {
-                uint32_t payload = (diff > 0)
-                    ? (uint32_t)diff
-                    : (uint32_t)(diff + (int32_t)((1u << cat) - 1u));
-                combined = (code << cat) | payload;
-            }
+            int tot_bits = total_len[cat];
+            uint32_t payload = (diff >= 0) ? (uint32_t)diff
+                : (uint32_t)diff + ((1u << cat) - 1u);
+            uint32_t combined = prefix[cat] | payload;
 
             bit_acc = (bit_acc << tot_bits) | (uint64_t)combined;
             nbits += tot_bits;
-            strip_total_bits += (uint64_t)tot_bits;
 
             if (nbits >= 32) {
                 nbits -= 32;
@@ -1156,7 +1194,6 @@ int s9_v8_rw2_writer_write_pair(struct s9_v8_rw2_writer *w,
                     if (rc != S9_OK) {
                         w->bit_acc = bit_acc;
                         w->nbits = nbits;
-                        w->strip_total_bits = strip_total_bits;
                         return rc;
                     }
                     buf_pos = 0;
@@ -1176,7 +1213,6 @@ int s9_v8_rw2_writer_write_pair(struct s9_v8_rw2_writer *w,
     w->buf_pos = buf_pos;
     w->bit_acc = bit_acc;
     w->nbits = nbits;
-    w->strip_total_bits = strip_total_bits;
     memcpy(w->pred, first_pred, sizeof(first_pred));
     return S9_OK;
 }
@@ -1198,7 +1234,7 @@ int s9_v8_rw2_writer_end_strip(struct s9_v8_rw2_writer *w) {
                 uint32_t ad = (diff < 0) ? (uint32_t)(-diff) : (uint32_t)diff;
                 uint32_t cat = v8_diff_category(ad);
                 if (cat >= w->num_symbols) return S9_ERR_RANGE;
-                int rc = v8w_put_bits(w, w->sym_code[cat], (int)w->sym_len[cat]);
+                int rc = v8w_put_bits(w, w->prefix[cat] >> cat, (int)(w->total_len[cat] - cat));
                 if (rc != S9_OK) return rc;
                 if (cat > 0) {
                     uint32_t payload = (uint32_t)(diff + (int32_t)((1u << cat) - 1u));
@@ -1209,6 +1245,9 @@ int s9_v8_rw2_writer_end_strip(struct s9_v8_rw2_writer *w) {
         }
     }
 
+    w->strip_total_bits =
+        ((w->cur_out_pos - (uint64_t)w->out_strip_offsets[w->active_strip]) + (uint64_t)w->buf_pos) * 8u +
+        (uint64_t)w->nbits;
     if (w->strip_total_bits > 0xFFFFFFFFu) return S9_ERR_RANGE;
     w->out_strip_bitlens[w->active_strip] = (uint32_t)w->strip_total_bits;
 

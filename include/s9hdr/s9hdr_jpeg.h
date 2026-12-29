@@ -57,7 +57,7 @@ typedef struct s9_jpeg_exif {
     uint32_t prefix_end_off;      /* End of APPn metadata segments (before first DQT/SOF/DHT) */
 } s9_jpeg_exif_t;
 
-/* Deferred 12-byte MPF header patch for sequential-only writers (seek == NULL) */
+/* Deferred MPF + Ultra HDR XMP GContainer header patch for sequential-only writers (seek == NULL) */
 typedef struct s9_jpeg_mpf_patch {
     bool     valid;
     bool     little_endian;
@@ -67,6 +67,17 @@ typedef struct s9_jpeg_mpf_patch {
     uint32_t entry1_size_val;
     uint32_t entry1_off_off;
     uint32_t entry1_off_val;
+    bool     has_entry2;
+    uint32_t entry2_size_off;
+    uint32_t entry2_size_val;
+    uint32_t entry2_off_off;
+    uint32_t entry2_off_val;
+    bool     has_xmp_gc;
+    uint32_t xmp_body_off;        /* Offset of Primary XMP XML payload inside first chunk */
+    uint32_t xmp_body_cap;        /* Fixed byte capacity of Primary XMP XML payload */
+    uint32_t xmp_primary_pad;     /* GContainer Primary Item:Padding (bytes before GainMap SOI) */
+    uint32_t xmp_gainmap_len;     /* GContainer GainMap Item:Length (GainMap JPEG byte length) */
+    char     xmp_about[48];       /* Preserved anchor rdf:about="..." (e.g. Panasonic uuid:...) */
 } s9_jpeg_mpf_patch_t;
 
 typedef struct s9_jpeg_fuse_cfg {
@@ -79,6 +90,9 @@ typedef struct s9_jpeg_fuse_cfg {
     const s9_smp_exec_t *smp_opt; /* Optional dual-core SMP co-worker (Core 0: Decode; Core 1: Mertens+Encode) */
     s9_jpeg_progress_fn progress_cb;
     void    *progress_ctx;
+    bool     fast_fuse;           /* Opt-in aggressive fast mode (default false) */
+    bool     ultra_hdr;           /* Opt-in Ultra HDR (ISO/IEC 21496-1 + GContainer XMP + Gain Map, default false) */
+    float    hdr_headroom_ev;     /* Optional HDR headroom override in EV (0.0 = auto from EV span, clamped 1.0..3.5) */
 } s9_jpeg_fuse_cfg_t;
 
 typedef struct s9_jpeg_fuse_stats {
@@ -87,6 +101,7 @@ typedef struct s9_jpeg_fuse_stats {
     s9_align_offset_t shifts[3];
     uint32_t primary_bytes;
     uint32_t mpf_preview_bytes;
+    uint32_t gainmap_bytes;
     uint32_t thumb_bytes;
     uint32_t smp_workers_used;
     s9_jpeg_mpf_patch_t mpf_patch;
