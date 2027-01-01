@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(lumix-s9-hdr VERSION 0.2.0 LANGUAGES C)
+project(lumix-s9-hdr VERSION 0.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -13,6 +13,7 @@ add_library(s9hdr_core STATIC
     src/dng_writer.c
     src/hdr_fuse.c
     src/jpeg_hdr.c
+    src/s9_lut.c
 )
 
 target_include_directories(s9hdr_core
@@ -31,6 +32,7 @@ add_library(s9hdr_venus STATIC
     platform/venus/s9_venus_io.c
     platform/venus/s9_gyro_reader.c
     platform/venus/s9_hdr_menu.c
+    platform/venus/s9_crazy_lut.c
 )
 target_include_directories(s9hdr_venus
     PUBLIC

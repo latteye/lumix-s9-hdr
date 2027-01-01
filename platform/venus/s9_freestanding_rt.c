@@ -271,9 +271,9 @@ double pow(double base, double exp) {
     return exp2_impl(exp * log2(base));
 }
 
-/* ---------------- Static 448 KiB Fallback Heap (1 MiB MPL Arena at Runtime) ---------------- */
+/* ---------------- Static 400 KiB Fallback Heap (1 MiB MPL Arena at Runtime) ---------------- */
 
-#define S9_VENUS_HEAP_BYTES (448u * 1024u)
+#define S9_VENUS_HEAP_BYTES (400u * 1024u)
 
 typedef struct s9_heap_blk {
     size_t size_and_flags; /* bits[63:4] = payload size (multiple of 16), bit[0] = is_free */

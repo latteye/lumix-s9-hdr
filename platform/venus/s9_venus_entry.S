@@ -153,6 +153,187 @@ s9_venus_entry_key_hook:
 
     b s9_fw0210_key_target
 
+/*
+ * Crazy LUT Slot-Gen Hook Trampoline called via `b s9_venus_entry_lut_gen_hook`
+ * patched at 0x11CB69730: uint8_t fn(uint8_t slot).
+ * Preserves ALL caller-saved GPRs + NEON q0..q7. If s9_crazy_lut_gen_hook_c(slot)
+ * returns non-zero (1..255), returns that generation directly to caller;
+ * otherwise executes displaced `and w0, w0, #0xff` (0x12001C00) and resumes 0x11CB69734.
+ */
+    .global s9_venus_entry_lut_gen_hook
+s9_venus_entry_lut_gen_hook:
+    sub sp, sp, #304
+    stp x0,  x1,  [sp, #0]
+    stp x2,  x3,  [sp, #16]
+    stp x4,  x5,  [sp, #32]
+    stp x6,  x7,  [sp, #48]
+    stp x8,  x9,  [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x29, [sp, #144]
+    str x30,      [sp, #160]
+    stp q0,  q1,  [sp, #176]
+    stp q2,  q3,  [sp, #208]
+    stp q4,  q5,  [sp, #240]
+    stp q6,  q7,  [sp, #272]
+
+    and w0, w0, #0xff
+    bl s9_crazy_lut_gen_hook_c
+    cbz w0, 1f
+
+    /* Intercepted: return our RAM generation counter (1..255) in w0 */
+    and x0, x0, #0xff
+    str x0, [sp, #0]
+    ldp q6,  q7,  [sp, #272]
+    ldp q4,  q5,  [sp, #240]
+    ldp q2,  q3,  [sp, #208]
+    ldp q0,  q1,  [sp, #176]
+    ldr x30,      [sp, #160]
+    ldp x18, x29, [sp, #144]
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8,  x9,  [sp, #64]
+    ldp x6,  x7,  [sp, #48]
+    ldp x4,  x5,  [sp, #32]
+    ldp x2,  x3,  [sp, #16]
+    ldp x0,  x1,  [sp, #0]
+    add sp, sp, #304
+    ret
+
+1:
+    ldp q6,  q7,  [sp, #272]
+    ldp q4,  q5,  [sp, #240]
+    ldp q2,  q3,  [sp, #208]
+    ldp q0,  q1,  [sp, #176]
+    ldr x30,      [sp, #160]
+    ldp x18, x29, [sp, #144]
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8,  x9,  [sp, #64]
+    ldp x6,  x7,  [sp, #48]
+    ldp x4,  x5,  [sp, #32]
+    ldp x2,  x3,  [sp, #16]
+    ldp x0,  x1,  [sp, #0]
+    add sp, sp, #304
+    .word 0x12001C00
+    b s9_fw0210_lut_gen_resume
+
+/*
+ * Crazy LUT Loader Hook Trampoline called via `b s9_venus_entry_lut_load_hook`
+ * patched at 0x11CB69770: lut_obj_t *fn(uint32_t lut_type, uint8_t slot).
+ * If s9_crazy_lut_load_hook_c(lut_type, slot) returns a non-NULL immortal RAM
+ * lut_obj_t* (slot=0xFE, grid_size=33), returns it directly; otherwise executes
+ * displaced `stp x19, x20, [sp, #-0x20]!` (0xA9BE53F3) and resumes 0x11CB69774.
+ */
+    .global s9_venus_entry_lut_load_hook
+s9_venus_entry_lut_load_hook:
+    sub sp, sp, #304
+    stp x0,  x1,  [sp, #0]
+    stp x2,  x3,  [sp, #16]
+    stp x4,  x5,  [sp, #32]
+    stp x6,  x7,  [sp, #48]
+    stp x8,  x9,  [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x29, [sp, #144]
+    str x30,      [sp, #160]
+    stp q0,  q1,  [sp, #176]
+    stp q2,  q3,  [sp, #208]
+    stp q4,  q5,  [sp, #240]
+    stp q6,  q7,  [sp, #272]
+
+    and w1, w1, #0xff
+    bl s9_crazy_lut_load_hook_c
+    cbz x0, 2f
+
+    /* Intercepted: return our immortal RAM lut_obj_t* in x0 */
+    str x0, [sp, #0]
+    ldp q6,  q7,  [sp, #272]
+    ldp q4,  q5,  [sp, #240]
+    ldp q2,  q3,  [sp, #208]
+    ldp q0,  q1,  [sp, #176]
+    ldr x30,      [sp, #160]
+    ldp x18, x29, [sp, #144]
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8,  x9,  [sp, #64]
+    ldp x6,  x7,  [sp, #48]
+    ldp x4,  x5,  [sp, #32]
+    ldp x2,  x3,  [sp, #16]
+    ldp x0,  x1,  [sp, #0]
+    add sp, sp, #304
+    ret
+
+2:
+    ldp q6,  q7,  [sp, #272]
+    ldp q4,  q5,  [sp, #240]
+    ldp q2,  q3,  [sp, #208]
+    ldp q0,  q1,  [sp, #176]
+    ldr x30,      [sp, #160]
+    ldp x18, x29, [sp, #144]
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8,  x9,  [sp, #64]
+    ldp x6,  x7,  [sp, #48]
+    ldp x4,  x5,  [sp, #32]
+    ldp x2,  x3,  [sp, #16]
+    ldp x0,  x1,  [sp, #0]
+    add sp, sp, #304
+    .word 0xA9BE53F3
+    b s9_fw0210_lut_load_resume
+
+/*
+ * Crazy LUT Backup-Sync Guard Hook called via `b s9_venus_entry_lut_sync_hook`
+ * patched at 0x11C8C4950 (`void sync_lut_table_to_backup(void *src)`).
+ * Temporarily restores the original stock UTF-16LE LUT name in RAM before
+ * firmware copies 0x9BAC bytes to persistent 0x1107AD380, then restores our
+ * live display name in RAM — 0% NAND/EEPROM name contamination!
+ */
+    .global s9_venus_entry_lut_sync_hook
+s9_venus_entry_lut_sync_hook:
+    cbz x0, 3f
+    stp x19, x30, [sp, #-0x10]!
+    mov x19, x0
+    bl s9_crazy_lut_sync_pre_c
+    mov x0, x19
+    ldr x16, =0x11C8C4954
+    blr x16
+    mov x0, x19
+    bl s9_crazy_lut_sync_post_c
+    ldp x19, x30, [sp], #0x10
+3:
+    ret
+
+/*
+ * Crazy LUT Backup-Reload Reapply Hook called via `b s9_venus_entry_lut_reload_hook`
+ * patched at 0x11C9B1AD0 (`void reload_lut_table_from_backup(void)`).
+ * Lets firmware copy all 39 clean stock rows from 0x1107AD380 -> 0x1165363A8,
+ * then immediately re-applies our live .cube UTF-16LE display name to RAM + OSD caches!
+ */
+    .global s9_venus_entry_lut_reload_hook
+s9_venus_entry_lut_reload_hook:
+    stp x29, x30, [sp, #-0x10]!
+    adr x30, 4f
+    str x30, [sp, #-0x10]!
+    ldr x16, =0x11C9B1AD4
+    br  x16
+4:
+    bl  s9_crazy_lut_reload_post_c
+    ldp x29, x30, [sp], #0x10
+    ret
+
 /* Worker thread entry points posted via JOB_POST (0x11CBE9810) */
     .global s9_venus_entry_job
 s9_venus_entry_job:

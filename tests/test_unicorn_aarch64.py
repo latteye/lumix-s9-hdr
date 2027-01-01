@@ -358,11 +358,11 @@ class VenusEmulator:
         self.mu.mem_map(0x10F800000, 0x00300000, UC_PROT_ALL)  # EEPROM + DRIVE_BYTE + CRE/GET_MPL
         self.mu.mem_map(0x116340000, 0x00010000, UC_PROT_ALL)  # BIS_GLOBAL_ADDR (0x116347640)
         self.mu.mem_map(0x116440000, 0x00010000, UC_PROT_ALL)  # DISP_GATE_1..3
-        self.mu.mem_map(0x116520000, 0x00010000, UC_PROT_ALL)  # P06 Menu Settings RAM table (0x116527000..B000)
+        self.mu.mem_map(0x116520000, 0x00030000, UC_PROT_ALL)  # P06 UI state + Menu Settings + LUT RAM names
         self.mu.mem_map(0x116AE0000, 0x00010000, UC_PROT_ALL)  # REC_SIGNAL
         self.mu.mem_map(0x117B00000, 0x00010000, UC_PROT_ALL)  # LV_CLOSED_0..1
         self.mu.mem_map(STOCK_LV_OSD_VA, STOCK_LV_OSD_BYTES, UC_PROT_ALL)  # Stock GC355 Live-View AF/OSD buffer
-        self.mu.mem_map(0x11C700000, 0x00600000, UC_PROT_ALL)  # FW .text + OSD + RTOS APIs + RAW14 code
+        self.mu.mem_map(0x11C500000, 0x00800000, UC_PROT_ALL)  # FW .text/.data + UI_STATE_PTR + OSD + RTOS APIs + LUT hooks
         self.mu.mem_map(OSD_POOL_BASE, OSD_POOL_SIZE, UC_PROT_ALL)  # RTOS MPL OSD Layer 0 pool
         self.mu.mem_map(0x11E0E0000, 0x00010000, UC_PROT_ALL)  # DCF_SEM_PTR_ADDR (0x11E0EAF20)
         self.mu.mem_map(0x11E3D0000, 0x00010000, UC_PROT_ALL)  # RAW14 data table (0x11E3D0E10..2F)
@@ -394,6 +394,7 @@ class VenusEmulator:
         self.mu.mem_write(RAW14_CODE0_VA, struct.pack("<I", RAW14_CODE0_GUARD))
         self.mu.mem_write(RAW14_CODE1_VA, struct.pack("<I", RAW14_CODE1_STOCK))
         self.mu.mem_write(BIS_GLOBAL_ADDR, struct.pack("<Q", BIS_STRUCT_EXPECTED))
+        self.mu.mem_write(0x11C56ACD8, struct.pack("<Q", 0x116523000))  # UI_STATE_PTR_ADDR -> live UI struct
 
         self.mu.mem_write(P09_ANCHOR, struct.pack("<Q", P09_ANCHOR_VAL))
         self.mu.mem_write(DRIVE_BYTE, bytes([0x02]))

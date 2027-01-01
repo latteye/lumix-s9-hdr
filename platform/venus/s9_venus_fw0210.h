@@ -144,7 +144,58 @@ extern "C" {
 #define S9_FW0210_DFS_REMOVE_ADDR      0x11C8711E0ULL
 #define S9_FW0210_DFS_REMOVE_INSN1     0xA90053F3U    /* +4: stp x19, x20, [sp] */
 #define S9_FW0210_DFS_REMOVE_INSN2     0x12001C53U    /* +8: and w19, w2, #0xff */
+#define S9_FW0210_DFS_FIND_FIRST_ADDR  0x11C871D20ULL /* uint16_t(mount, req[0x28], &h, entries, &cnt, 0, &ctx) */
+#define S9_FW0210_DFS_FIND_FIRST_INSN1 0xA90053F3U    /* +4: stp x19, x20, [sp] */
+#define S9_FW0210_DFS_FIND_CLOSE_ADDR  0x11C872060ULL /* uint16_t(h, ctx) */
+#define S9_FW0210_DFS_FIND_CLOSE_INSN0 0xD10843FFU    /* +0: sub sp, sp, #0x210 */
+#define S9_FW0210_DFS_FIND_ENTRY_BYTES 0x438U
+#define S9_FW0210_DFS_FIND_ATTR_OFF    0x410U
+#define S9_FW0210_DFS_FIND_EOF         0xA508U
 #define S9_FW0210_DFS_ERR_EXIST        0xA406U
+
+/*
+ * Verified FW 0210 Real-Time 3D LUT Hooks & Live ISP Sync (Scheme A — 100% RAM-Only!)
+ *   - NEVER writes EEPROM [0x10F810000..0x10F9163FF] and NEVER calls NAND writers.
+ *   - 0x11CB69730: uint8_t lut_slot_get_gen(uint8_t slot) — sole caller 0x11CB6581C (Dual-LUT Composer)
+ *   - 0x11CB69770: lut_obj_t *lut_slot_load(uint32_t lut_type, uint8_t slot) — 4 callers (ISP/Dual/Cube)
+ *   - 0x11C8C9F30/0x11C8CA000/0x11C8C9DF0: Live ISP LUT upload triggers using camera's cached mode args
+ */
+#define S9_FW0210_LUT_GEN_ADDR         0x11CB69730ULL
+#define S9_FW0210_LUT_GEN_RESUME       0x11CB69734ULL
+#define S9_FW0210_LUT_GEN_ORIG_INSN    0x12001C00U    /* and w0, w0, #0xff */
+#define S9_FW0210_LUT_GEN_GUARD_INSN   0x51000400U    /* +4: sub w0, w0, #1 */
+
+#define S9_FW0210_LUT_LOAD_ADDR        0x11CB69770ULL
+#define S9_FW0210_LUT_LOAD_RESUME      0x11CB69774ULL
+#define S9_FW0210_LUT_LOAD_ORIG_INSN   0xA9BE53F3U    /* stp x19, x20, [sp, #-0x20]! */
+#define S9_FW0210_LUT_LOAD_GUARD_INSN  0x12001C24U    /* +4: and w4, w1, #0xff */
+
+/* Verified FW 0210 LUT Library Backup-Sync Gateway (sole writer to persistent 0x1107AD380!)
+ * Hooked so RAM display name override in 0x116523000+0x133B4 NEVER leaks to backup/EEPROM/NAND! */
+#define S9_FW0210_LUT_SYNC_ADDR        0x11C8C4950ULL
+#define S9_FW0210_LUT_SYNC_RESUME      0x11C8C4954ULL
+#define S9_FW0210_LUT_SYNC_ORIG_INSN   0xB4000240U    /* cbz x0, #0x11c8c4998 */
+#define S9_FW0210_LUT_SYNC_GUARD_INSN  0xA9BF7BF3U    /* +4: stp x19, x30, [sp, #-0x10]! */
+
+/* Verified FW 0210 LUT Library Reload-From-Backup (0x1107AD380 -> 0x1165363A8 on every menu/detail transition!)
+ * Hooked to immediately re-apply our RAM display name after firmware refreshes the RAM table from backup! */
+#define S9_FW0210_LUT_RELOAD_ADDR      0x11C9B1AD0ULL
+#define S9_FW0210_LUT_RELOAD_ORIG_INSN 0xF81F0FFEU    /* str x30, [sp, #-0x10]! */
+#define S9_FW0210_LUT_RELOAD_GUARD     0x97FC4B97U    /* +4: bl 0x11c8c4930 */
+
+/* Verified FW 0210 In-Place Real-Time LUT & Dual-LUT ISP Hot-Reload API (0-EEPROM, 0-NAND!)
+ * Disassembled from 0x11C8DEA60 (called with w0=1 at 0x11C8E27B4 & 0x11C8E27D8 on LUT overwrite):
+ *   void master_lut_sync(uint8_t force);
+ *   When force == 1, bypasses all 12 dedup caches and dispatches IPC 0xF0040026 via
+ *   0x11C8DE7F0 (REAL TIME LUT 0x23) or 0x11C8DE880 (MY PHOTO STYLE Dual-LUT 0x26..0x2F)
+ *   -> 0x11C9D3F08 -> 0x11C778D80 -> 0x11CB655B0 (Dual-LUT Composer) -> our hooks! */
+#define S9_FW0210_LUT_APPLY_ADDR       0x11C8DEA60ULL
+#define S9_FW0210_LUT_APPLY_INSN0      0xA9BC53F3U    /* +0x000: stp x19, x20, [sp, #-0x40]! */
+#define S9_FW0210_LUT_APPLY_INSN3      0x97FF97A1U    /* +0x00C: bl  0x11c8c48f0 */
+#define S9_FW0210_LUT_APPLY_INSN63     0x71008C1FU    /* +0x0FC: cmp w0, #0x23 (REAL TIME LUT) */
+#define S9_FW0210_LUT_APPLY_INSN95     0x17FFFF05U    /* +0x17C: b   0x11c8de7f0 (send 0xF0040026) */
+
+#define S9_FW0210_CRAZY_LUT_BYTES      0x00080000U    /* 512 KiB permanent RAM: 2x lut_obj_t + 1024 catalog */
 
 #define S9_FW0210_DCF_SEM_PTR_ADDR     0x11E0EAF20ULL /* uint32_t g_smc_dcf_sem_id */
 #define S9_FW0210_RTOS_WAI_SEM_ADDR    0x11ECF614CULL
@@ -171,8 +222,8 @@ extern "C" {
 #define S9_FW0210_TIER0_POOL_BYTES     0x02680000U /* 38.5 MiB Tier-0 MPL pool */
 #define S9_FW0210_TIER1_BLOCK_BYTES    0x01C00000U /* 28.0 MiB single allocation (OSD + IO + 24 MiB RAM stage) */
 #define S9_FW0210_TIER1_POOL_BYTES     0x01C80000U /* 28.5 MiB Tier-1 MPL pool */
-#define S9_FW0210_OSD_BLOCK_BYTES      0x002FA000U /* 2.98 MiB single allocation (OSD + 512KB IO + 128KB DMA) */
-#define S9_FW0210_OSD_POOL_BYTES       0x00340000U /* 3.25 MiB Tier-2 fallback MPL pool */
+#define S9_FW0210_OSD_BLOCK_BYTES      0x0037A000U /* 3.48 MiB single allocation (OSD + 512KB IO + 128KB DMA + 512KB CrazyLUT) */
+#define S9_FW0210_OSD_POOL_BYTES       0x003C0000U /* 3.75 MiB Tier-2 fallback MPL pool */
 #define S9_FW0210_OSD_ATTR_COUNT       21U         /* attr 0x00 .. 0x14 */
 
 #define S9_FW0210_OSD_LAYER_ENABLE     0x11C75B3C0ULL /* int32_t(layer, enable) */
@@ -224,7 +275,22 @@ extern "C" {
 #define S9_HWKEY_B1_FDIAL_R            0x00000002U
 #define S9_HWKEY_B1_DEL_LONG           0x00001000U
 
-#define S9_HWKEY_B2_LUT                0x00400000U
+#define S9_HWKEY_B2_LUT                0x02000000U
+
+/* Verified live PhotoStyle / Real-Time LUT RAM offsets under *(u64*)0x11C56ACD8 (0x116523000)
+ * Cross-checked against 0x11C8DEA60, 0x11C8DE7F0, 0x11C8DE880, and 0x11CB63F30:
+ *   - ui_row in 0..38 -> table_id = *(u16*)(ui + 0x133B0 + ui_row * 0x30C)
+ *   - table_id in 2..40 -> 1-based user slot (table_id - 1) in 1..39 passed to 0x11CB69730/0x11CB69770! */
+#define S9_FW0210_UI_STATE_PTR_ADDR    0x11C56ACD8ULL
+#define S9_FW0210_UI_PS_ID_OFF         0x0E44U    /* 0x23 == REAL TIME LUT */
+#define S9_FW0210_UI_LUT_EN_OFF        0x1C58U    /* REAL TIME LUT enable */
+#define S9_FW0210_UI_LUT_SLOT_OFF      0x1C59U    /* REAL TIME LUT ui_row (0x29 = OFF) */
+#define S9_FW0210_UI_LUT_TBL_OFF       0x133B0ULL /* LUT_LIBRARY_ROW[ui_row].table_id (u16) */
+#define S9_FW0210_UI_LUT_NAME_OFF      0x133B4ULL /* LUT_LIBRARY_ROW[ui_row].name_utf16le[256] (0x202 B) */
+#define S9_FW0210_UI_LUT_ROW_STRIDE    0x30CULL
+/* Verified live OSD display-name caches (0x11C8E1860..0x11C8E18D8, volatile RAM under 0x116523000!) */
+#define S9_FW0210_UI_OSD_LUT_FULL_OFF  0x17CAULL  /* 0x1165247CA: 0x200 B UTF-16LE full name */
+#define S9_FW0210_UI_OSD_LUT_SHORT_OFF 0x1C40ULL  /* 0x116524C40: 0x18 B UTF-16LE short name (0x10..0x16 B) */
 
 /* Selective UI swallow masks while OSD menu is open (NEVER swallows SHUTTER or REC!) */
 #define S9_HWKEY_SWALLOW_B0            0x0C0024FFU

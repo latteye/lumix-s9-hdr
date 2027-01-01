@@ -5,8 +5,10 @@
  */
 ENTRY(s9_venus_entry_table)
 
-PROVIDE(s9_fw0210_imu_resume = 0x11CAABE34);
-PROVIDE(s9_fw0210_key_target = 0x11C918A60);
+PROVIDE(s9_fw0210_imu_resume      = 0x11CAABE34);
+PROVIDE(s9_fw0210_key_target      = 0x11C918A60);
+PROVIDE(s9_fw0210_lut_gen_resume  = 0x11CB69734);
+PROVIDE(s9_fw0210_lut_load_resume = 0x11CB69774);
 
 MEMORY {
     PLUGIN_RAM (rwx) : ORIGIN = 0x11E5B6000, LENGTH = 768K
@@ -30,7 +32,7 @@ SECTIONS {
 
     . = ALIGN(64);
     __dat_file_end = .;
-    ASSERT(__dat_file_end <= 0x11E5F2000, "S9HDR.DAT binary image exceeds 240 KiB loader limit")
+    ASSERT(__dat_file_end <= 0x11E5FE000, "S9HDR.DAT binary image exceeds 288 KiB loader limit")
 
     .bss (NOLOAD) : ALIGN(64) {
         __bss_start = .;
