@@ -3,6 +3,7 @@
 #include "s9_venus_io.h"
 #include "s9_gyro_reader.h"
 #include "s9_hdr_menu.h"
+#include "s9_crazy_lut.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1476,11 +1477,11 @@ static void test_venus_fw0210_platform_and_menu(void) {
     CHECK(strcmp(plan.kept_lut_jpg_path, jpgs[0]) == 0, "keeps ref 0 EV LUT JPG");
     CHECK(plan.delete_count == 4u, "deletes 4 intermediate bracket files (2 RW2 + 2 JPG)");
 
-    /* OSD Layer 0 ABGR8888 render smoke check + 12-row 2-page S5M2 menu + Auto-AEB + Fast Fuse + Ultra HDR */
+    /* OSD Layer 0 ABGR8888 render smoke check + 13-row 2-page S5M2 menu + Auto-AEB + Fast Fuse + Ultra HDR + Crazy LUTs */
     mst.menu_open = true;
     mst.auto_triggered = true;
     mst.cursor = 0U;
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_UP) && mst.cursor == 11U, "12-row 2-page HDR menu wraps 0 -> 11");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_UP) && mst.cursor == 12U, "13-row 2-page HDR menu wraps 0 -> 12");
     /* Row 10 (ULTRA HDR): defaults OFF, toggles ON/OFF, persists in binary cfg */
     mst.cursor = 10U;
     CHECK(mst.cfg.ultra_hdr == 0U, "ultra_hdr defaults OFF");
@@ -1873,6 +1874,377 @@ static void test_jpeg_fine_align_and_smp(void) {
 #endif
 }
 
+static void test_crazy_luts_engine(void) {
+    printf("[TEST] Crazy LUTs .cube/.cub/.vlt parser, tetrahedral resampler & 1024-slot catalog\n");
+
+    /* 1. Synthetic 2^3 .cube with single-quoted title, #LUMIXPHOTOSTYLE, and R<->B channel swap */
+    const char *cube_swap =
+        "#LUMIXPHOTOSTYLE V-Log\r\n"
+        "TITLE 'Test Swap'\r\n"
+        "LUT_3D_SIZE 2\r\n"
+        "DOMAIN_MIN 0.0 0.0 0.0\r\n"
+        "DOMAIN_MAX 1.0 1.0 1.0\r\n"
+        "\r\n"
+        "0.0 0.0 0.0\r\n"
+        "0.0 0.0 1.0\r\n"
+        "0.0 1.0 0.0\r\n"
+        "0.0 1.0 1.0\r\n"
+        "1.0 0.0 0.0\r\n"
+        "1.0 0.0 1.0\r\n"
+        "1.0 1.0 0.0\r\n"
+        "1.0 1.0 1.0\r\n";
+
+    s9_lut_meta_t meta;
+    float rgb2[2 * 2 * 2 * 3];
+    CHECK(s9_lut_probe_header_mem((const uint8_t *)cube_swap, strlen(cube_swap), &meta) == S9_OK,
+          "LUT header probe succeeds");
+    CHECK(strcmp(meta.title, "Test Swap") == 0, "Single-quoted TITLE parsed");
+    CHECK(meta.base_ps_id == (uint8_t)S9_PS_VLOG, "#LUMIXPHOTOSTYLE V-Log -> S9_PS_VLOG");
+    CHECK(meta.lut_size == 2u, "LUT_3D_SIZE 2 parsed");
+
+    CHECK(s9_lut_parse_mem((const uint8_t *)cube_swap, strlen(cube_swap),
+                           &meta, rgb2, 2u * 2u * 2u * 3u) == S9_OK,
+          "Full .cube mem parse succeeds");
+
+    /* Verify all 6 tetrahedra on exact linear R<->B swap */
+    const float test_pts[6][3] = {
+        { 0.8f, 0.5f, 0.2f }, /* T1: r>=g>=b */
+        { 0.8f, 0.2f, 0.5f }, /* T2: r>=b>g  */
+        { 0.5f, 0.2f, 0.8f }, /* T3: b>r>=g  */
+        { 0.2f, 0.5f, 0.8f }, /* T4: b>=g>r  */
+        { 0.2f, 0.8f, 0.5f }, /* T5: g>b>=r  */
+        { 0.5f, 0.8f, 0.2f }  /* T6: g>r>b   */
+    };
+    bool all_tet_ok = true;
+    for (int t = 0; t < 6; ++t) {
+        float out[3];
+        s9_lut_eval_tetrahedral(rgb2, 2u, test_pts[t][0], test_pts[t][1], test_pts[t][2], out);
+        if (fabsf(out[0] - test_pts[t][2]) > 1e-5f ||
+            fabsf(out[1] - test_pts[t][1]) > 1e-5f ||
+            fabsf(out[2] - test_pts[t][0]) > 1e-5f) {
+            all_tet_ok = false;
+        }
+    }
+    CHECK(all_tet_ok, "6-simplex tetrahedral eval exact across all 6 simplices");
+
+    /* 2. Dual-LUT composition: Swap(Swap(x)) at 100% == Identity, and 50% opacity check */
+    float *comp17 = (float *)malloc(S9_LUT_VENUS_TDL_NODES * 3u * sizeof(float));
+    uint32_t *tdl_r = (uint32_t *)malloc(S9_LUT_VENUS_TDL_NODES * sizeof(uint32_t));
+    uint32_t *tdl_g = (uint32_t *)malloc(S9_LUT_VENUS_TDL_NODES * sizeof(uint32_t));
+    uint32_t *tdl_b = (uint32_t *)malloc(S9_LUT_VENUS_TDL_NODES * sizeof(uint32_t));
+    CHECK(comp17 && tdl_r && tdl_g && tdl_b, "LUT test buffers allocated");
+    if (comp17 && tdl_r && tdl_g && tdl_b) {
+        CHECK(s9_lut_compose(rgb2, 2u, 100u, rgb2, 2u, 100u, comp17, 17u) == S9_OK,
+              "Dual-LUT compose succeeds");
+        CHECK(s9_lut_resample_to_venus_tdl17(comp17, 17u, tdl_r, tdl_g, tdl_b) == S9_OK,
+              "Venus 17^3 TDL resample succeeds");
+        /* Node (r=16, g=8, b=0) should be exact identity: R=2^21-1, G=~2^20, B=0 */
+        size_t idx = (0u * 17u + 8u) * 17u + 16u;
+        CHECK(tdl_r[idx] == S9_LUT_VENUS_TDL_MAX_VAL &&
+              tdl_b[idx] == 0u &&
+              tdl_g[idx] >= 1048575u && tdl_g[idx] <= 1048576u,
+              "Swap(Swap(x)) -> Venus 21-bit TDL identity exact");
+
+        /* Opacity 50% on Swap: (1, 0, 0) -> (0.5, 0, 0.5) */
+        float rgb2_op[2 * 2 * 2 * 3];
+        memcpy(rgb2_op, rgb2, sizeof(rgb2));
+        s9_lut_apply_opacity(rgb2_op, 2u, 50u);
+        float mid[3];
+        s9_lut_eval_tetrahedral(rgb2_op, 2u, 1.0f, 0.0f, 0.0f, mid);
+        CHECK(fabsf(mid[0] - 0.5f) < 1e-5f && fabsf(mid[1]) < 1e-5f && fabsf(mid[2] - 0.5f) < 1e-5f,
+              "50% opacity blends cleanly with identity");
+    }
+
+    /* 3. Panasonic VariCam .vlt 12-bit integer format (0..4095) */
+    const char *vlt_mini =
+        "LUT_3D_SIZE 2\n"
+        "LUT_3D_INPUT_RANGE 0 4095\n"
+        "0 0 0\n4095 0 0\n0 4095 0\n4095 4095 0\n"
+        "0 0 4095\n4095 0 4095\n0 4095 4095\n4095 4095 4095\n";
+    float vlt_rgb[2 * 2 * 2 * 3];
+    CHECK(s9_lut_parse_mem((const uint8_t *)vlt_mini, strlen(vlt_mini), &meta, vlt_rgb, 24u) == S9_OK,
+          "Panasonic .vlt 12-bit integer parse succeeds");
+    CHECK(meta.is_vlt == 1u && fabsf(vlt_rgb[23] - 1.0f) < 1e-5f && fabsf(vlt_rgb[0]) < 1e-5f,
+          ".vlt normalized to [0..1]");
+
+    /* 4. 1024-slot SD catalog: capacity, dedup, INDEX.TXT parsing, and sorting */
+    s9_lut_entry_t *entries = (s9_lut_entry_t *)malloc(S9_LUT_MAX_SLOTS * sizeof(s9_lut_entry_t));
+    CHECK(entries != NULL && sizeof(s9_lut_entry_t) == 64u, "Catalog entry is exact 64 bytes (64 KiB for 1024)");
+    if (entries) {
+        s9_lut_catalog_t cat;
+        s9_lut_catalog_init(&cat, entries, S9_LUT_MAX_SLOTS);
+        const char *idx_txt =
+            "# Crazy LUTs index\r\n"
+            "FILM/KD2383.cub|Kodak 2383|VLOG\r\n"
+            "FJ3513.cub|Fuji 3513|STD\r\n"
+            "FJ3513.CUB|Duplicate Ignored|STD\r\n"
+            "README.txt|Skipped Non-LUT|STD\r\n"
+            "VARICAM.vlt||LOGC3\r\n";
+        uint16_t added = s9_lut_catalog_parse_index(&cat, idx_txt, strlen(idx_txt));
+        CHECK(added == 3u && cat.count == 3u, "INDEX.TXT parsed 3 unique supported LUTs");
+        s9_lut_catalog_sort(&cat);
+        CHECK(strcmp(cat.entries[0].rel_path, "FILM\\KD2383.cub") == 0 &&
+              cat.entries[0].base_ps_id == (uint8_t)S9_PS_VLOG,
+              "Catalog normalized slash & sorted alphabetically");
+        CHECK(strcmp(cat.entries[1].rel_path, "FJ3513.cub") == 0 &&
+              strcmp(cat.entries[2].title, "VARICAM") == 0 &&
+              (cat.entries[2].flags & S9_LUT_FLAG_VLT) != 0u,
+              "Catalog derived .vlt title and flag");
+
+        /* Fill remaining slots up to 1024 */
+        char fname[32];
+        for (uint32_t i = cat.count; i < S9_LUT_MAX_SLOTS; ++i) {
+            snprintf(fname, sizeof(fname), "LUT_%04u.cube", i);
+            CHECK(s9_lut_catalog_add(&cat, fname, NULL, (uint8_t)S9_PS_VLOG, 33u, 0u) == S9_OK,
+                  "Catalog accepts up to 1024 entries");
+        }
+        CHECK(cat.count == 1024u, "Catalog reached full 1024 slots");
+        CHECK(s9_lut_catalog_add(&cat, "OVERFLOW.cube", NULL, 0u, 33u, 0u) == S9_ERR_RANGE,
+              "Catalog rejects 1025th entry with S9_ERR_RANGE");
+        free(entries);
+    }
+
+#ifdef _WIN32
+    /* 5. Real user .cub file streaming test (if present in Downloads\LUTS) */
+    {
+        s9_io_t fio;
+        if (s9_io_stdio_open_read("C:\\Users\\latte\\Downloads\\LUTS\\FJ3513.cub", &fio) == S9_OK) {
+            float *cube33 = (float *)malloc(S9_LUT_VENUS_CUBE33_NODES * 3u * sizeof(float));
+            uint16_t *u16_33 = (uint16_t *)malloc(S9_LUT_VENUS_CUBE33_NODES * 3u * sizeof(uint16_t));
+            CHECK(cube33 != NULL && u16_33 != NULL, "33^3 real .cub buffers allocated");
+            if (cube33 && u16_33 && tdl_r && tdl_g && tdl_b) {
+                CHECK(s9_lut_parse_io(&fio, &meta, cube33, S9_LUT_VENUS_CUBE33_NODES * 3u) == S9_OK,
+                      "Real FJ3513.cub streaming parse succeeded");
+                CHECK(strcmp(meta.title, "Fuji 3513") == 0 && meta.lut_size == 33u,
+                      "Real FJ3513.cub title='Fuji 3513' size=33");
+                CHECK(s9_lut_resample_to_u16(cube33, 33u, 33u, 65535u, u16_33) == S9_OK,
+                      "Real FJ3513.cub -> 33^3 u16 succeeded");
+                CHECK(s9_lut_resample_to_venus_tdl17(cube33, 33u, tdl_r, tdl_g, tdl_b) == S9_OK,
+                      "Real FJ3513.cub -> Venus 17^3 21-bit TDL succeeded");
+                printf("  -> Real FJ3513.cub verified: title='%s', N=%u, TDL[0]=(%u,%u,%u)\n",
+                       meta.title, meta.lut_size, tdl_r[0], tdl_g[0], tdl_b[0]);
+            }
+            free(cube33);
+            free(u16_33);
+            s9_io_close(&fio);
+        }
+    }
+#endif
+
+    free(comp17);
+    free(tdl_r);
+    free(tdl_g);
+    free(tdl_b);
+}
+
+static void test_crazy_lut_manager_and_browser(void) {
+    printf("[Test] Crazy LUTs RAM manager, hook dispatch, DFS parser, and Tab 1 browser...\n");
+
+    uint8_t *pool = (uint8_t *)malloc(S9_FW0210_CRAZY_LUT_BYTES);
+    uint8_t *scratch = (uint8_t *)malloc(0x100000u);
+    CHECK(pool != NULL && scratch != NULL, "Allocated Crazy LUT test buffers");
+
+    s9_crazy_lut_reset_runtime(&g_crazy_lut);
+    CHECK(s9_crazy_lut_init(&g_crazy_lut, pool, S9_FW0210_CRAZY_LUT_BYTES) == S9_OK,
+          "s9_crazy_lut_init succeeded in 512 KiB pool");
+    CHECK(g_crazy_lut.initialized && g_crazy_lut.catalog.capacity == S9_LUT_MAX_SLOTS,
+          "Catalog initialized for 1024 slots");
+
+    /* Build a small valid 2x2x2 .cube in memory */
+    const char *cube_good =
+        "TITLE \"Test Warm\"\n"
+        "LUT_3D_SIZE 2\n"
+        "0.0 0.0 0.0\n"
+        "1.0 0.1 0.0\n"
+        "0.0 1.0 0.0\n"
+        "1.0 1.0 0.0\n"
+        "0.0 0.0 0.9\n"
+        "1.0 0.1 0.9\n"
+        "0.0 1.0 0.9\n"
+        "1.0 1.0 0.9\n";
+
+    /* Load into ch 0 (AUTO slot = 0) and ch 1 (explicit slot 7) */
+    CHECK(s9_crazy_lut_load_from_memory(&g_crazy_lut, 0u, (const uint8_t *)cube_good,
+                                        strlen(cube_good), "warm.cube", 0, scratch, 0x100000u) == S9_OK,
+          "Loaded valid .cube into LUT1 (AUTO slot)");
+    s9_crazy_lut_set_target_slot(&g_crazy_lut, 1u, 7u);
+    CHECK(s9_crazy_lut_load_from_memory(&g_crazy_lut, 1u, (const uint8_t *)cube_good,
+                                        strlen(cube_good), "warm2.cube", 1, scratch, 0x100000u) == S9_OK,
+          "Loaded valid .cube into LUT2 (slot 7)");
+
+    /* Hook dispatch: verified from 0x11CB63F30 — user LUT slots passed to 0x11CB69730/0x11CB69770
+       are 1-based 1..39 (Sample LUTs use lut_type == 2). */
+    s9_fw0210_lut_obj_t *loaded_s1 = (s9_fw0210_lut_obj_t *)s9_crazy_lut_dispatch_load(&g_crazy_lut, 0u, 1u);
+    CHECK(loaded_s1 != NULL && s9_crazy_lut_effective_slot(&g_crazy_lut, 0u) == 1u,
+          "Unpinned AUTO LUT1 intercepts user slot 1");
+    s9_fw0210_lut_obj_t *loaded0 = (s9_fw0210_lut_obj_t *)s9_crazy_lut_dispatch_load(&g_crazy_lut, 0u, 3u);
+    CHECK(loaded0 != NULL, "Unpinned AUTO LUT1 intercepts user slot 3");
+    CHECK(loaded0->slot == S9_CRAZY_LUT_OBJ_IMMORTAL_SLOT && loaded0->grid_size == 33u,
+          "Injected object has immortal slot=0xFE and grid_size=33");
+    CHECK(s9_crazy_lut_effective_slot(&g_crazy_lut, 0u) == 3u, "AUTO LUT1 tracked effective_slot=3");
+    CHECK(loaded0->rgb[S9_CRAZY_LUT_RGB_COUNT - 3u] == 65535u,
+          "Injected 33^3 cube white corner R == 65535");
+
+    /* Pinned AUTO slot (auto_bound_slot=4) overrides ONLY slot 4, keeping other 38 built-in NAND slots intact! */
+    g_crazy_lut.ch[0].auto_bound_slot = 4u;
+    CHECK(s9_crazy_lut_dispatch_load(&g_crazy_lut, 0u, 4u) == g_crazy_lut.ch[0].obj,
+          "Pinned AUTO LUT1 intercepts bound slot 4");
+    CHECK(s9_crazy_lut_dispatch_load(&g_crazy_lut, 0u, 2u) == NULL,
+          "Pinned AUTO LUT1 leaves built-in NAND slot 2 untouched");
+    g_crazy_lut.ch[0].auto_bound_slot = 0u;
+
+    /* Explicit LUT2 (slot 7) overrides cleanly; Sample LUT (lut_type == 2) passes through */
+    CHECK(s9_crazy_lut_dispatch_load(&g_crazy_lut, 0u, 7u) == g_crazy_lut.ch[1].obj,
+          "Explicit LUT2 intercepts user slot 7");
+    CHECK(s9_crazy_lut_dispatch_load(&g_crazy_lut, 2u, 1u) == NULL,
+          "Sample LUT (lut_type=2) passes through to stock FW");
+
+    /* Generation hook returns non-zero gen for active slots and 0 (passthrough) for inactive */
+    uint32_t g7 = s9_crazy_lut_dispatch_gen(&g_crazy_lut, 7u);
+    CHECK(g7 >= 1u && g7 <= 255u, "Gen hook returns non-zero generation for user slot 7");
+    CHECK(s9_crazy_lut_dispatch_gen(&g_crazy_lut, 12u) != 0u,
+          "Unpinned AUTO LUT1 dynamically tracks user slot 12");
+
+    /* Atomic failure safety: corrupt .cube must NOT destroy previously active LUT1 */
+    const char *cube_bad = "LUT_3D_SIZE 33\nnot_a_number\n";
+    CHECK(s9_crazy_lut_load_from_memory(&g_crazy_lut, 0u, (const uint8_t *)cube_bad,
+                                        strlen(cube_bad), "bad.cube", 2, scratch, 0x100000u) != S9_OK,
+          "Corrupt .cube cleanly rejected");
+    CHECK(g_crazy_lut.ch[0].active && strcmp(g_crazy_lut.ch[0].active_filename, "warm.cube") == 0,
+          "Previous LUT1 remains intact after failed load");
+
+    /* Unloading LUT1 restores stock passthrough for slot 3 while LUT2 stays active on slot 7 */
+    s9_crazy_lut_unload(&g_crazy_lut, 0u);
+    CHECK(s9_crazy_lut_dispatch_load(&g_crazy_lut, 0u, 3u) == NULL,
+          "Unloaded LUT1 passes user slot 3 to stock FW");
+    CHECK(s9_crazy_lut_dispatch_gen(&g_crazy_lut, 12u) == 0u,
+          "Unloaded user slot 12 passes through gen hook");
+    CHECK(s9_crazy_lut_dispatch_load(&g_crazy_lut, 0u, 7u) == g_crazy_lut.ch[1].obj,
+          "LUT2 still active on user slot 7");
+    s9_crazy_lut_unload(&g_crazy_lut, 1u);
+
+    /* DFS_FindFirst 0x438 entry extractor: ASCII + UTF-16LE + sorting */
+    uint8_t dfs_entry[S9_FW0210_DFS_FIND_ENTRY_BYTES];
+    char extracted[S9_LUT_PATH_MAX];
+    memset(dfs_entry, 0, sizeof(dfs_entry));
+    memcpy(dfs_entry + 0x00, "FJ3513.cub", 10u);
+    CHECK(s9_crazy_lut_extract_dfs_name(dfs_entry, extracted, sizeof(extracted)) &&
+          strcmp(extracted, "FJ3513.cub") == 0,
+          "DFS extractor parsed ASCII filename at +0x00");
+
+    memset(dfs_entry, 0, sizeof(dfs_entry));
+    const char *u16_src = "Velvia50.cube";
+    for (size_t i = 0; u16_src[i] != '\0'; ++i) {
+        dfs_entry[0x10u + i * 2u] = (uint8_t)u16_src[i];
+        dfs_entry[0x10u + i * 2u + 1u] = 0u;
+    }
+    CHECK(s9_crazy_lut_extract_dfs_name(dfs_entry, extracted, sizeof(extracted)) &&
+          strcmp(extracted, "Velvia50.cube") == 0,
+          "DFS extractor parsed UTF-16LE filename");
+
+    /* Populate 25 catalog entries out of order and sort alphabetically */
+    g_crazy_lut.catalog.count = 0u;
+    CHECK(s9_lut_catalog_add(&g_crazy_lut.catalog, "zeta.cube", "Zeta", 0u, 33u, 0u) == S9_OK,
+          "Add zeta");
+    CHECK(s9_lut_catalog_add(&g_crazy_lut.catalog, "Alpha.cub", "Alpha", 0u, 33u, 0u) == S9_OK,
+          "Add Alpha");
+    for (uint32_t i = 2u; i < 25u; ++i) {
+        char fn[32];
+        snprintf(fn, sizeof(fn), "Film_%02u.vlt", i);
+        CHECK(s9_lut_catalog_add(&g_crazy_lut.catalog, fn, NULL, 0u, 17u, S9_LUT_FLAG_VLT) == S9_OK,
+              "Add Film entry");
+    }
+    s9_lut_catalog_sort(&g_crazy_lut.catalog);
+    CHECK(strcmp(g_crazy_lut.catalog.entries[0].rel_path, "Alpha.cub") == 0 &&
+          strcmp(g_crazy_lut.catalog.entries[24].rel_path, "zeta.cube") == 0,
+          "Catalog Shell-sort ordered filenames case-insensitively");
+
+    /* Left-Rail Tab Focus + Tab 1 (Clean Single-LUT 1024 Browser) + OSD render */
+    s9_hdr_menu_state_t mst;
+    s9_hdr_menu_init(&mst);
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_MENU) && mst.menu_open &&
+          mst.active_tab == (uint8_t)S9_MENU_TAB_HDR && !mst.tab_focus,
+          "DEL+Q (S9_KEY_MENU) always opens Tab 0 (HDR)");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_LEFT) && mst.tab_focus,
+          "LEFT moves cursor to Left Vertical Tab Rail");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_DOWN) && mst.active_tab == (uint8_t)S9_MENU_TAB_LUT &&
+          mst.tab_focus && mst.lut_cursor == 1u,
+          "DOWN on Left Rail switches live to Tab 1 (LUT) on first entry");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && !mst.tab_focus,
+          "RIGHT enters Tab 1 right-hand LUT list");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && mst.lut_cursor == 11u,
+          "RIGHT jumps +10 rows in LUT browser");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_DIAL_L) && mst.lut_cursor == 1u,
+          "DIAL_L jumps -10 rows in LUT browser");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_DOWN) && mst.lut_cursor == 2u,
+          "DOWN advances +1 row");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_OK) && mst.lut_apply_requested &&
+          mst.lut_apply_ch == 0u && mst.lut_apply_idx == 1 && mst.menu_open,
+          "SET on Row 2 latches ch=0 catalog_idx=1 while keeping menu open for live preview");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_LEFT) && mst.tab_focus,
+          "LEFT from LUT list returns focus to Left Rail");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_UP) && mst.active_tab == (uint8_t)S9_MENU_TAB_HDR,
+          "UP on Left Rail switches back to Tab 0 (HDR)");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_DOWN) && mst.active_tab == (uint8_t)S9_MENU_TAB_LUT,
+          "Switch back to Tab 1 for OSD render check");
+    mst.tab_focus = false;
+
+    /* Security hardening: path-traversal / dotfile / colon rejection & NaN/Inf float safety */
+    CHECK(s9_lut_catalog_add(&g_crazy_lut.catalog, "..\\S9HDR.DAT", NULL, 0u, 33u, 0u) == S9_ERR_INVALID_ARG,
+          "Catalog rejects ..\\ path traversal");
+    CHECK(s9_lut_catalog_add(&g_crazy_lut.catalog, "sub/../../x.cube", NULL, 0u, 33u, 0u) == S9_ERR_INVALID_ARG,
+          "Catalog rejects nested .. traversal");
+    CHECK(s9_lut_catalog_add(&g_crazy_lut.catalog, "A:evil.cube", NULL, 0u, 33u, 0u) == S9_ERR_INVALID_ARG,
+          "Catalog rejects drive-letter colon");
+    CHECK(s9_lut_catalog_add(&g_crazy_lut.catalog, "._mac.cube", NULL, 0u, 33u, 0u) == S9_ERR_INVALID_ARG,
+          "Catalog rejects macOS AppleDouble dotfile");
+    {
+        const char *cube_extreme =
+            "LUT_3D_SIZE 2\n"
+            "DOMAIN_MIN -1e500 -1e500 -1e500\n"
+            "DOMAIN_MAX  1e500  1e500  1e500\n"
+            "0 0 0\n1e500 0 0\n0 1e500 0\n1 1 0\n"
+            "0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        s9_lut_meta_t m_ext;
+        float ext_buf[2u * 2u * 2u * 3u];
+        CHECK(s9_lut_parse_mem((const uint8_t *)cube_extreme, strlen(cube_extreme),
+                               &m_ext, ext_buf, 2u * 2u * 2u * 3u) == S9_OK,
+              "Extreme exponent .cube parses without Inf/NaN poisoning");
+        float out_nan[3] = { -1.0f, -1.0f, -1.0f };
+        volatile float z = 0.0f;
+        float nan_val = z / z;
+        s9_lut_eval_tetrahedral(ext_buf, 2u, nan_val, nan_val, nan_val, out_nan);
+        CHECK(out_nan[0] >= 0.0f && out_nan[0] <= 1.0f &&
+              out_nan[1] >= 0.0f && out_nan[1] <= 1.0f &&
+              out_nan[2] >= 0.0f && out_nan[2] <= 1.0f,
+              "NaN input to tetrahedral LUT evaluator clamps safely to [0,1]");
+    }
+
+    uint32_t *fb = (uint32_t *)calloc(960u * 720u, sizeof(uint32_t));
+    CHECK(fb != NULL, "Allocated 960x720 OSD framebuffer");
+    s9_hdr_osd_render(fb, 960u, 720u, &mst);
+    /* Verify amber top bar and Tab 1 active red pill were drawn */
+    CHECK(fb[120u * 960u + 140u] == S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF),
+          "Tab 1 OSD top accent bar rendered");
+    CHECK(fb[(120u + 18u + 54u + 2u) * 960u + (76u + 10u)] == S9_OSD_RGBA(0xD4, 0x20, 0x2C, 0xFF),
+          "Tab 1 left-rail LUT pill highlighted in LUMIX red");
+    free(fb);
+
+    /* Direct physical LUT button long-press (S9_KEY_OPEN_LUT) opens Tab 1 immediately */
+    s9_hdr_menu_init(&mst);
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_OPEN_LUT) && mst.menu_open &&
+          mst.active_tab == (uint8_t)S9_MENU_TAB_LUT && !mst.tab_focus && mst.lut_cursor == 1u,
+          "S9_KEY_OPEN_LUT opens directly onto Tab 1 (LUT) first entry");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_BACK) && !mst.menu_open &&
+          mst.active_tab == (uint8_t)S9_MENU_TAB_HDR,
+          "BACK closes menu and resets active_tab to HDR");
+
+    /* Clean up global manager state so subsequent tests start fresh */
+    s9_crazy_lut_reset_runtime(&g_crazy_lut);
+    free(scratch);
+    free(pool);
+}
+
 int main(void) {
     test_rw2_pack_unpack_roundtrip();
     test_hdr_fusion_14bit_and_12bit();
@@ -1882,6 +2254,8 @@ int main(void) {
     test_rw2_v8_encoder_and_hdr_fusion();
     test_venus_fw0210_platform_and_menu();
     test_jpeg_fine_align_and_smp();
+    test_crazy_luts_engine();
+    test_crazy_lut_manager_and_browser();
 
     if (g_failures == 0) {
         printf("\nALL TESTS PASSED.\n");

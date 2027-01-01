@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 /* LUMIX S5M2 / G100D style in-camera Shooting Menu > HDR (2-page, 12 items) */
-#define S9_HDR_MENU_ITEM_COUNT 12U
+#define S9_HDR_MENU_ITEM_COUNT 13U
 
 typedef enum s9_hdr_mode {
     S9_HDR_MODE_OFF  = 0,
@@ -49,9 +49,18 @@ typedef enum s9_hdr_key {
     S9_KEY_LEFT  = 4,
     S9_KEY_RIGHT = 5,
     S9_KEY_OK    = 6,
-    S9_KEY_QUICK = 7, /* One-press OFF -> AUTO -> ON toggle */
-    S9_KEY_BACK  = 8  /* Close HDR menu overlay */
+    S9_KEY_QUICK = 7, /* HDR tab: OFF->AUTO->ON; LUT tab: switch LUT1/LUT2 */
+    S9_KEY_BACK     = 8,  /* Close menu overlay */
+    S9_KEY_TAB      = 9,  /* Switch between Tab 0 (HDR) and Tab 1 (Crazy LUTs 1024) */
+    S9_KEY_OPEN_LUT = 10, /* Open menu directly on Tab 1 (Crazy LUTs 1024) via long-press LUT */
+    S9_KEY_DIAL_L   = 11, /* Front/rear dial CCW: HDR value -1 / LUT page -10 */
+    S9_KEY_DIAL_R   = 12  /* Front/rear dial CW:  HDR value +1 / LUT page +10 */
 } s9_hdr_key_t;
+
+typedef enum s9_menu_tab {
+    S9_MENU_TAB_HDR = 0,
+    S9_MENU_TAB_LUT = 1
+} s9_menu_tab_t;
 
 typedef enum s9_hdr_busy_state {
     S9_HDR_IDLE       = 0,
@@ -79,7 +88,7 @@ typedef struct s9_hdr_cfg {
 typedef struct s9_hdr_menu_state {
     s9_hdr_cfg_t cfg;
     bool menu_open;
-    uint8_t cursor;           /* 0..11 */
+    uint8_t cursor;           /* 0..12 */
     bool dirty;               /* true when cfg changed and should be saved to A:\S9HDR.CFG */
     uint8_t cfg_save_failed;  /* 1 when writing A:\S9HDR.CFG failed (e.g. write-protected SD) */
     bool fuse_now_requested;  /* latched true when user selects [FUSE LAST 3 SHOTS] + SET */
@@ -95,6 +104,18 @@ typedef struct s9_hdr_menu_state {
     uint16_t dcf_folder;      /* live camera DCF folder (e.g. 102) */
     uint16_t dcf_filenum;     /* live camera DCF file number (e.g. 2999) */
     uint16_t last_out_num;    /* last fused output file number (0 if none yet) */
+
+    /* Crazy LUTs (1024-LUT Browser, Tab 1) & Left-Rail Tab Focus state */
+    uint8_t  active_tab;      /* s9_menu_tab_t: 0 = HDR, 1 = Crazy LUTs */
+    bool     tab_focus;       /* true when D-pad cursor is on the left vertical tab rail */
+    uint8_t  lut_ch;          /* active browser channel (0 = single active LUT) */
+    uint8_t  lut_status;      /* 0=idle, 1=loading, 2=applied, 3=error */
+    uint8_t  lut_apply_ch;    /* channel requested for load/unload */
+    uint16_t lut_cursor;      /* 0 = [OFF] Stock, 1..count = catalog[cursor - 1] */
+    uint16_t lut_scroll;      /* top visible row in 7-row LUT list */
+    int32_t  lut_apply_idx;   /* -1 = unload/stock, >=0 = catalog index */
+    bool     lut_apply_requested;
+    bool     lut_rescan_requested;
 } s9_hdr_menu_state_t;
 
 /* Live-view / 0 EV histogram summary for smartphone-style Auto HDR trigger */

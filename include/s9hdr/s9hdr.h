@@ -10,9 +10,9 @@ extern "C" {
 #endif
 
 #define S9HDR_VERSION_MAJOR 0
-#define S9HDR_VERSION_MINOR 2
+#define S9HDR_VERSION_MINOR 3
 #define S9HDR_VERSION_PATCH 0
-#define S9HDR_VERSION_STRING "0.2.0"
+#define S9HDR_VERSION_STRING "0.3.0"
 
 /* Sony IMX410 / Panasonic DC-S9 calibrated defaults */
 #define S9_IMX410_DEFAULT_WIDTH        6016u
@@ -45,5 +45,6 @@ const char *s9_status_str(s9_status_t status);
 #include "s9hdr_dng.h"
 #include "s9hdr_fuse.h"
 #include "s9hdr_jpeg.h"
+#include "s9hdr_lut.h"
 
 #endif /* S9HDR_H */

@@ -27,7 +27,7 @@ S9C1_MAGIC = 0x31433953  # 'S9C1' LE
 MAX_S9C1_BODY = 0x7E0    # 2016 bytes (total file <= 0x800)
 
 PLUGIN_RAM_BASE = 0x11E5B6000
-PLUGIN_DAT_MAX  = 0x0003C000  # 240 KiB max .DAT image
+PLUGIN_DAT_MAX  = 0x00048000  # 288 KiB max .DAT image
 PLUGIN_RAM_END  = 0x11E676000 # 768 KiB verified safe DRAM window
 
 IMU_HOOK_ADDR   = 0x11CAABE30
@@ -109,6 +109,7 @@ def compile_s9hdr_dat(zig: str) -> tuple[bytes, dict]:
         REPO_ROOT / "platform" / "venus" / "s9_freestanding_rt.c",
         REPO_ROOT / "platform" / "venus" / "s9_venus_io.c",
         REPO_ROOT / "platform" / "venus" / "s9_hdr_menu.c",
+        REPO_ROOT / "platform" / "venus" / "s9_crazy_lut.c",
         REPO_ROOT / "platform" / "venus" / "s9_venus_main.c",
         REPO_ROOT / "src" / "io_stdio.c",
         REPO_ROOT / "src" / "rw2_parser.c",
@@ -116,6 +117,7 @@ def compile_s9hdr_dat(zig: str) -> tuple[bytes, dict]:
         REPO_ROOT / "src" / "align.c",
         REPO_ROOT / "src" / "hdr_fuse.c",
         REPO_ROOT / "src" / "jpeg_hdr.c",
+        REPO_ROOT / "src" / "s9_lut.c",
     ]
     ld_script = REPO_ROOT / "platform" / "venus" / "s9hdr_dat.ld"
     elf_path = BUILD_DIR / "s9hdr.elf"
@@ -145,7 +147,9 @@ def compile_s9hdr_dat(zig: str) -> tuple[bytes, dict]:
     cold_size_sources = {
         "s9_venus_main.c",
         "s9_hdr_menu.c",
+        "s9_crazy_lut.c",
         "s9_venus_io.c",
+        "s9_lut.c",
         "rw2_parser.c",
         "io_stdio.c",
     }
@@ -213,6 +217,14 @@ def assemble_s9auto_bin(zig: str, dat_len: int, dat_fnv: int) -> bytes:
     key_bl_lo = 0x94000000 | (((PLUGIN_RAM_BASE - a2_addr) >> 2) & 0x03FFFFFF)
     key_bl_span = (0x000C0000 >> 2)  # 0x30000 words = 768 KiB plugin window
     imu_orig_lo = IMU_ORIG_QWORD & 0xFFFFFFFF
+    lut_gen_addr, lut_gen_orig = 0x11CB69730, 0x12001C00
+    lut_load_addr, lut_load_orig = 0x11CB69770, 0xA9BE53F3
+    lut_sync_addr, lut_sync_orig = 0x11C8C4950, 0xB4000240
+    lut_reload_addr, lut_reload_orig = 0x11C9B1AD0, 0xF81F0FFE
+    lut_gen_b_lo = 0x14000000 | (((PLUGIN_RAM_BASE - lut_gen_addr) >> 2) & 0x03FFFFFF)
+    lut_load_b_lo = 0x14000000 | (((PLUGIN_RAM_BASE - lut_load_addr) >> 2) & 0x03FFFFFF)
+    lut_sync_b_lo = 0x14000000 | (((PLUGIN_RAM_BASE - lut_sync_addr) >> 2) & 0x03FFFFFF)
+    lut_reload_b_lo = 0x14000000 | (((PLUGIN_RAM_BASE - lut_reload_addr) >> 2) & 0x03FFFFFF)
 
     # Check static FW0210 anchors (0, 1, 3, 4, 5) first; anchor 2 (0x11C9E6D90) is
     # checked on cold boot / hot-upgrade (stock 0x97FCC734 or any BL into our plugin window).
@@ -282,6 +294,54 @@ warm_upgrade_unhook:
     dc cvau, x10
     ic ivau, x10
 1:
+    {mov_imm64('x10', lut_gen_addr)}
+    ldr w11, [x10]
+    {mov_imm32('w12', lut_gen_b_lo)}
+    sub w12, w11, w12
+    {mov_imm32('w13', key_bl_span)}
+    cmp w12, w13
+    b.hs 11f
+    {mov_imm32('w11', lut_gen_orig)}
+    str w11, [x10]
+    dc cvau, x10
+    ic ivau, x10
+11:
+    {mov_imm64('x10', lut_load_addr)}
+    ldr w11, [x10]
+    {mov_imm32('w12', lut_load_b_lo)}
+    sub w12, w11, w12
+    {mov_imm32('w13', key_bl_span)}
+    cmp w12, w13
+    b.hs 12f
+    {mov_imm32('w11', lut_load_orig)}
+    str w11, [x10]
+    dc cvau, x10
+    ic ivau, x10
+12:
+    {mov_imm64('x10', lut_sync_addr)}
+    ldr w11, [x10]
+    {mov_imm32('w12', lut_sync_b_lo)}
+    sub w12, w11, w12
+    {mov_imm32('w13', key_bl_span)}
+    cmp w12, w13
+    b.hs 13f
+    {mov_imm32('w11', lut_sync_orig)}
+    str w11, [x10]
+    dc cvau, x10
+    ic ivau, x10
+13:
+    {mov_imm64('x10', lut_reload_addr)}
+    ldr w11, [x10]
+    {mov_imm32('w12', lut_reload_b_lo)}
+    sub w12, w11, w12
+    {mov_imm32('w13', key_bl_span)}
+    cmp w12, w13
+    b.hs 14f
+    {mov_imm32('w11', lut_reload_orig)}
+    str w11, [x10]
+    dc cvau, x10
+    ic ivau, x10
+14:
     dsb ish
     isb
 

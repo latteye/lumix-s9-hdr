@@ -9,12 +9,14 @@ CORE_SRCS := \
 	src/align.c \
 	src/dng_writer.c \
 	src/hdr_fuse.c \
-	src/jpeg_hdr.c
+	src/jpeg_hdr.c \
+	src/s9_lut.c
 
 VENUS_SRCS := \
 	platform/venus/s9_venus_io.c \
 	platform/venus/s9_gyro_reader.c \
-	platform/venus/s9_hdr_menu.c
+	platform/venus/s9_hdr_menu.c \
+	platform/venus/s9_crazy_lut.c
 
 CORE_OBJS := $(CORE_SRCS:.c=.o)
 VENUS_OBJS := $(VENUS_SRCS:.c=.o)
