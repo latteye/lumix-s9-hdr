@@ -234,4 +234,7 @@ The JPEG benchmark also checks that decoding the next row starts before the firs
 
 ## 📄 License
 
-Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)**, `Copyright (c) 2026 latteye`. See [`LICENSE`](./LICENSE) for full terms.
+Starting from **`v0.3.2`**, this project is licensed under the **GNU General Public License v3.0 (`GPL-3.0`)**, `Copyright (c) 2026-2027 latteye`. See [`LICENSE`](./LICENSE) for the full license text.
+
+> **Copyleft Notice**: Any redistributed derivative work, modified firmware payload, or integrated product built on this codebase must also be licensed under **`GPL-3.0`** with full corresponding source code disclosed.
+
