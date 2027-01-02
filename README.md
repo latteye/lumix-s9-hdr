@@ -246,5 +246,7 @@ JPEG 基准还检查双核能否在首行编码结束前开始解码下一行，
 
 ## 📄 开源协议（License）
 
-本项目采用 **MIT + NO CLAUDE License (`MITNC-1.0`)** 开源发布，版权所有 `Copyright (c) 2026 latteye`，完整协议文本详见 [`LICENSE`](./LICENSE)。
+自 **`v0.3.2`** 起，本项目采用 **GNU General Public License v3.0（`GPL-3.0`）** 开源发布，版权所有 `Copyright (c) 2026-2027 latteye`，完整协议文本详见 [`LICENSE`](./LICENSE)。
+
+> **Copyleft 开源义务提示**：任何基于本项目修改、整合或二次分发的衍生作品（包括固件载荷、插件或商业产品），均必须同样遵循 **`GPL-3.0`** 协议完整公开对应源代码，不得闭源分发。
 
