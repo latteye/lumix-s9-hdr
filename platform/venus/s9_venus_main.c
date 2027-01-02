@@ -81,6 +81,8 @@ typedef struct s9_osd_ctrl {
     size_t   fast_dma_cap;
     uint8_t *crazy_lut_buf;
     size_t   crazy_lut_cap;
+    uint8_t *ext_font_buf;
+    size_t   ext_font_cap;
     uint8_t *ram_stage_buf;
     size_t   ram_stage_cap;
     uint8_t *smp_scratch_buf;
@@ -136,7 +138,7 @@ typedef struct s9_sd_cfg {
     bool align;
     char in_path[3][96];
     char out_path[96];
-    char lut_file[S9_CRAZY_LUT_CHANNELS][S9_LUT_PATH_MAX];
+    char lut_file[S9_CRAZY_LUT_CHANNELS][S9_CRAZY_LUT_REL_PATH_MAX];
     uint8_t lut_slot[S9_CRAZY_LUT_CHANNELS];
 } s9_sd_cfg_t;
 
@@ -175,10 +177,15 @@ static volatile uint8_t g_ui_hook_open;
 static uint32_t g_drain_b[3];
 static uint8_t  g_wake_key_held;
 /* Physical LUT button short-press (100% native Panasonic LUT menu) vs long-press (>=350ms -> Crazy LUTs 1024) */
-static volatile uint8_t  g_lut_hold_state; /* 0=idle, 1=measuring, 3=opened while held (drain release) */
+static volatile uint8_t  g_lut_hold_state; /* 0=idle, 1=measuring physical LUT press */
 static volatile uint64_t g_lut_press_t0;
 static uint32_t g_lut_press_pkt[S9_HWKEY_PKT_BYTES / 4u];
+static uint32_t g_lut_handoff_pkt[S9_HWKEY_PKT_BYTES / 4u];
+/* Long-press SET (>=450ms) inside LUT sidebar toggles favorite without closing menu */
+static volatile uint8_t  g_set_hold_state; /* 0=idle, 1=measuring, 2=fav toggled (drain release) */
+static volatile uint64_t g_set_press_t0;
 #define S9_LUT_LONG_PRESS_MS 350ULL
+#define S9_SET_LONG_PRESS_MS 450ULL
 typedef void (*fw_key_dispatch_fn)(uint32_t no_free_flag, uint32_t *pkt);
 
 /* Static .bss scratch for OSD descriptor, RTOS pool template, and DCIM scanning */
@@ -488,7 +495,9 @@ static void cfg_parse(s9_sd_cfg_t *c, s9_hdr_cfg_t *mc, const char *text, size_t
         } else if (mc && key_eq(ln, klen, "FAST_FUSE")) {
             mc->fast_fuse = (vbuf[0] == '1' || key_eq(vbuf, vb_len, "ON")) ? 1u : 0u;
         } else if (mc && key_eq(ln, klen, "ULTRA_HDR")) {
-            mc->ultra_hdr = (vbuf[0] == '1' || key_eq(vbuf, vb_len, "ON")) ? 1u : 0u;
+            if (vbuf[0] == '2' || key_eq(vbuf, vb_len, "STRONG")) mc->ultra_hdr = 2u;
+            else if (vbuf[0] == '1' || key_eq(vbuf, vb_len, "ON")) mc->ultra_hdr = 1u;
+            else mc->ultra_hdr = 0u;
         } else if (key_eq(ln, klen, "LUT1_FILE")) {
             copy_str_trim(c->lut_file[0], sizeof(c->lut_file[0]), vbuf, vb_len);
         } else if (key_eq(ln, klen, "LUT2_FILE")) {
@@ -539,20 +548,20 @@ static bool save_cfg_to_sd(void) {
     sb_str(&sb, "DEGHOST_LEVEL="); sb_u64(&sb, g_menu.cfg.deghost_level % 3u); sb_str(&sb, "\r\n");
     sb_str(&sb, "WAKE_KEY="); sb_str(&sb, wk_s[g_menu.cfg.wake_key % 3u]); sb_str(&sb, "\r\n");
     sb_str(&sb, "FAST_FUSE="); sb_u64(&sb, g_menu.cfg.fast_fuse ? 1u : 0u); sb_str(&sb, "\r\n");
-    sb_str(&sb, "ULTRA_HDR="); sb_u64(&sb, g_menu.cfg.ultra_hdr ? 1u : 0u); sb_str(&sb, "\r\n");
+    sb_str(&sb, "ULTRA_HDR="); sb_u64(&sb, (uint64_t)(g_menu.cfg.ultra_hdr % 3u)); sb_str(&sb, "\r\n");
     sb_str(&sb, "LUT1_SLOT=");
     if (g_crazy_lut.ch[0].target_slot == 0u) sb_str(&sb, "AUTO");
     else sb_u64(&sb, g_crazy_lut.ch[0].target_slot);
     sb_str(&sb, "\r\n");
     sb_str(&sb, "LUT1_FILE=");
-    if (g_crazy_lut.ch[0].active) sb_str(&sb, g_crazy_lut.ch[0].active_filename);
+    if (g_crazy_lut.ch[0].active) sb_str(&sb, g_crazy_lut.ch[0].active_rel_path);
     sb_str(&sb, "\r\n");
     sb_str(&sb, "LUT2_SLOT=");
     if (g_crazy_lut.ch[1].target_slot == 0u) sb_str(&sb, "AUTO");
     else sb_u64(&sb, g_crazy_lut.ch[1].target_slot);
     sb_str(&sb, "\r\n");
     sb_str(&sb, "LUT2_FILE=");
-    if (g_crazy_lut.ch[1].active) sb_str(&sb, g_crazy_lut.ch[1].active_filename);
+    if (g_crazy_lut.ch[1].active) sb_str(&sb, g_crazy_lut.ch[1].active_rel_path);
     sb_str(&sb, "\r\n");
     sb_str(&sb, "ROLLOFF="); sb_u64(&sb, g_cfg.rolloff ? 1u : 0u); sb_str(&sb, "\r\n");
     sb_str(&sb, "IN1="); sb_str(&sb, g_cfg.in_path[0]); sb_str(&sb, "\r\n");
@@ -888,6 +897,12 @@ static bool osd_ensure_pool(void) {
         (void)s9_crazy_lut_init(&g_crazy_lut, g_osd.crazy_lut_buf, g_osd.crazy_lut_cap);
         cur += S9_FW0210_CRAZY_LUT_BYTES;
     }
+    if (cur + S9_FW0210_EXT_FONT_BYTES + 0x600000ull <= block_end &&
+        s9_venus_addr_is_safe_ram(cur, S9_FW0210_EXT_FONT_BYTES)) {
+        g_osd.ext_font_buf = (uint8_t *)(uintptr_t)cur;
+        g_osd.ext_font_cap = S9_FW0210_EXT_FONT_BYTES;
+        cur += S9_FW0210_EXT_FONT_BYTES;
+    }
     if (cur + 0x600000ull <= block_end) {
         size_t total_rem = (size_t)((block_end - cur) & ~(uint64_t)63ull);
         if (s9_venus_addr_is_safe_ram(cur, total_rem)) {
@@ -1076,14 +1091,22 @@ static bool osd_open_layer(void) {
     g_osd_desc.width    = S9_FW0210_OSD_WIDTH;
     g_osd_desc.height   = S9_FW0210_OSD_HEIGHT;
 
-    uint8_t base_a9 = g_osd.saved_valid[9] ? g_osd.saved_attr[9] : 0u;
+    uint8_t base_a9  = g_osd.saved_valid[9]  ? g_osd.saved_attr[9]  : 0xFFu;
+    uint8_t base_a10 = g_osd.saved_valid[10] ? g_osd.saved_attr[10] : 0xFFu;
     if (enable(0u, 1u) != 0 ||
         config(&g_osd_desc, S9_FW0210_OSD_EMPTY_CALLBACK) != 0 ||
-        set_attr(0u, 0x0Au, 4u, S9_FW0210_OSD_EMPTY_CALLBACK) != 0 ||
-        set_attr(0u, 0x09u, (uint32_t)(base_a9 | 4u), S9_FW0210_OSD_EMPTY_CALLBACK) != 0) {
+        set_attr(0u, 0x0Au, (uint32_t)(base_a10 | 4u), S9_FW0210_OSD_EMPTY_CALLBACK) != 0 ||
+        set_attr(0u, 0x09u, (uint32_t)(base_a9  | 4u), S9_FW0210_OSD_EMPTY_CALLBACK) != 0) {
         osd_close_layer();
         return false;
     }
+    for (uint32_t a = 0u; a <= 20u; ++a) {
+        g_crazy_lut.osd_attr_pre[a] = g_osd.saved_valid[a] ? g_osd.saved_attr[a] : 0xEEu;
+        uint8_t pv = 0xEEu;
+        (void)get_attr(0u, a, &pv);
+        g_crazy_lut.osd_attr_post[a] = pv;
+    }
+    g_crazy_lut.osd_attr_valid = 1u;
     bool present_ok = g_menu.menu_open ? osd_present_current() : osd_present_hud_only();
     if (!present_ok) {
         osd_close_layer();
@@ -1471,6 +1494,7 @@ void s9_venus_key_hook_c(uint32_t *pkt) {
     if ((orig_raw0 & urgent_b0) != 0u) {
         g_wake_key_held = 0u;
         g_lut_hold_state = 0u;
+        g_set_hold_state = 0u;
         if (g_ui_hook_open != 0u || g_menu.menu_open || g_osd.is_open) {
             g_ui_hook_open = 0u;
             g_state.ui_close_req = 1u;
@@ -1481,17 +1505,14 @@ void s9_venus_key_hook_c(uint32_t *pkt) {
 
     /* 3) Menu closed: watch edge-triggered wake shortcuts in clean Live View (release-edge drained via g_drain_b!) */
     if (g_ui_hook_open == 0u) {
-        /* Drain release packet if 1 Hz backstop already opened Crazy LUTs while LUT was held */
-        if (g_lut_hold_state == 3u) {
-            swallow_pkt_mask(pkt, 0u, 0u, S9_HWKEY_B2_LUT, false);
-            if ((orig_raw2 & S9_HWKEY_B2_LUT) == 0u) {
+        if (g_state.boot_done == 0u || g_state.fuse_busy != 0u || !osd_closed_liveview_ok()) {
+            /* If a short-press LUT was already swallowed while waiting for release, replay it so it's never lost! */
+            if (g_lut_hold_state == 1u) {
+                g_lut_hold_state = 0u;
+                ((fw_key_dispatch_fn)(uintptr_t)S9_FW0210_P06_KEY_TARGET_ADDR)(1u, g_lut_press_pkt);
+            } else {
                 g_lut_hold_state = 0u;
             }
-            return;
-        }
-
-        if (g_state.boot_done == 0u || g_state.fuse_busy != 0u || !osd_closed_liveview_ok()) {
-            g_lut_hold_state = 0u;
             return;
         }
 
@@ -1610,12 +1631,45 @@ void s9_venus_key_hook_c(uint32_t *pkt) {
 
     if (close_edge && !ignore_wake_release) {
         g_ui_hook_open = 0u;
+        g_lut_hold_state = 0u;
+        g_set_hold_state = 0u;
         g_drain_b[0] = (orig_raw0 & S9_HWKEY_SWALLOW_B0) |
                        (((orig_raw1 & S9_HWKEY_B1_DEL_LONG) != 0u) ? S9_HWKEY_B0_BACK : 0u);
         g_drain_b[1] = orig_raw1 & S9_HWKEY_SWALLOW_B1;
         g_drain_b[2] = orig_raw2 & S9_HWKEY_SWALLOW_B2;
         key_ring_push(S9_KEY_BACK);
         queued = true;
+    } else if (g_menu.active_tab == (uint8_t)S9_MENU_TAB_LUT &&
+               ((e0 & S9_HWKEY_B0_SET) != 0u || g_set_hold_state != 0u)) {
+        g_wake_key_held = 0u;
+        if (g_set_hold_state == 0u && (e0 & S9_HWKEY_B0_SET) != 0u) {
+            g_set_press_t0 = s9_aarch64_read_cntvct();
+            g_set_hold_state = 1u;
+        } else if (g_set_hold_state == 1u) {
+            uint64_t frq = s9_effective_cntfrq();
+            uint64_t now = s9_aarch64_read_cntvct();
+            uint64_t elapsed_ms = (frq > 0ULL) ? (((now - g_set_press_t0) * 1000ULL) / frq) : 0ULL;
+            if ((orig_raw0 & S9_HWKEY_B0_SET) != 0u) {
+                if (elapsed_ms >= S9_SET_LONG_PRESS_MS) {
+                    g_set_hold_state = 2u;
+                    key_ring_push(S9_KEY_FAV_TOGGLE);
+                    queued = true;
+                }
+            } else {
+                g_set_hold_state = 0u;
+                if (elapsed_ms >= S9_SET_LONG_PRESS_MS) {
+                    key_ring_push(S9_KEY_FAV_TOGGLE);
+                } else {
+                    g_drain_b[0] = orig_raw0 & S9_HWKEY_SWALLOW_B0;
+                    g_drain_b[1] = orig_raw1 & S9_HWKEY_SWALLOW_B1;
+                    g_drain_b[2] = orig_raw2 & S9_HWKEY_SWALLOW_B2;
+                    key_ring_push(S9_KEY_OK);
+                }
+                queued = true;
+            }
+        } else if (g_set_hold_state == 2u && (orig_raw0 & S9_HWKEY_B0_SET) == 0u) {
+            g_set_hold_state = 0u;
+        }
     } else if ((e0 & S9_HWKEY_B0_SET) != 0u) {
         g_wake_key_held = 0u;
         g_drain_b[0] = orig_raw0 & S9_HWKEY_SWALLOW_B0;
@@ -1623,9 +1677,22 @@ void s9_venus_key_hook_c(uint32_t *pkt) {
         g_drain_b[2] = orig_raw2 & S9_HWKEY_SWALLOW_B2;
         key_ring_push(S9_KEY_OK);
         queued = true;
-    } else if (((e2 & S9_HWKEY_B2_LUT) != 0u || (e0 & S9_HWKEY_B0_DISP) != 0u) && !ignore_wake_release) {
+    } else if ((e2 & S9_HWKEY_B2_LUT) != 0u && !ignore_wake_release &&
+               g_menu.active_tab == (uint8_t)S9_MENU_TAB_LUT) {
+        /*
+         * Short-press LUT inside our LUT sidebar:
+         *   Commit highlighted LUT -> close sidebar -> replay native LUT press+release
+         *   so Panasonic's native LUT adjustment menu pops straight up (no SET needed)!
+         */
+        memcpy(g_lut_handoff_pkt, pkt, S9_HWKEY_PKT_BYTES);
+        g_ui_hook_open = 0u;
+        g_lut_hold_state = 0u;
+        g_set_hold_state = 0u;
         g_wake_key_held = 0u;
-        key_ring_push(S9_KEY_TAB);
+        g_drain_b[0] = orig_raw0 & S9_HWKEY_SWALLOW_B0;
+        g_drain_b[1] = orig_raw1 & S9_HWKEY_SWALLOW_B1;
+        g_drain_b[2] = (orig_raw2 & S9_HWKEY_SWALLOW_B2) | S9_HWKEY_B2_LUT;
+        key_ring_push(S9_KEY_LUT_NATIVE);
         queued = true;
     } else if ((e0 & S9_HWKEY_B0_Q) != 0u && !ignore_wake_release) {
         key_ring_push(S9_KEY_QUICK);
@@ -1687,8 +1754,50 @@ static uint8_t *crazy_lut_scratch_buf(size_t *out_cap) {
     return NULL;
 }
 
+static int32_t load_ext_font_file(uint8_t *dst, size_t max_bytes) {
+    if (!dst || max_bytes < 16u) return -1;
+    if (g_fs_ops.file_open && g_fs_ops.file_read && g_fs_ops.file_close) {
+        _Alignas(64) uint64_t fobj[8];
+        memset(fobj, 0, sizeof(fobj));
+        if (g_fs_ops.file_open(NULL, fobj, "A:\\S9FONT.BIN", S9_VENUS_MODE_READ) == 0u) {
+            size_t total = 0u;
+            size_t chunk_cap = (g_fs_ops.dma_buf && g_fs_ops.dma_cap > 0u) ? g_fs_ops.dma_cap : 65536u;
+            for (;;) {
+                if (total >= max_bytes) break;
+                size_t want = max_bytes - total;
+                if (want > chunk_cap) want = chunk_cap;
+                uint8_t *rb = (g_fs_ops.dma_buf && g_fs_ops.dma_cap >= want) ? g_fs_ops.dma_buf : (dst + total);
+                uint32_t got = 0u;
+                uint32_t rc = g_fs_ops.file_read(NULL, fobj, rb, (uint32_t)want, &got);
+                if (rc != 0u && rc != S9_FW0210_FILE_EOF_STATUS) break;
+                if (got == 0u) break;
+                if ((size_t)got > want) got = (uint32_t)want;
+                if (rb != dst + total) memcpy(dst + total, rb, (size_t)got);
+                total += (size_t)got;
+                if (rc == S9_FW0210_FILE_EOF_STATUS || (size_t)got < want) break;
+            }
+            (void)g_fs_ops.file_close(NULL, fobj);
+            if (total > 16u) return (int32_t)total;
+        }
+    }
+    if (g_fs_ops.card_read) {
+        return g_fs_ops.card_read(NULL, "A:\\S9FONT.BIN", dst, (uint32_t)max_bytes);
+    }
+    return -1;
+}
+
 static void crazy_lut_boot_setup(void) {
     if (!osd_ensure_pool() || !g_crazy_lut.initialized) return;
+
+    /* Load optional full-CJK 24x24 font (A:\S9FONT.BIN) into permanent DRAM via chunked DMA read */
+    g_crazy_lut.ext_font_loaded_bytes = 0;
+    if (g_osd.ext_font_buf != NULL && g_osd.ext_font_cap >= 16u) {
+        int32_t flen = load_ext_font_file(g_osd.ext_font_buf, g_osd.ext_font_cap);
+        g_crazy_lut.ext_font_loaded_bytes = flen;
+        if (flen > 16) {
+            s9_hdr_osd_set_ext_font(g_osd.ext_font_buf, (size_t)flen);
+        }
+    }
 
     for (uint8_t ch = 0u; ch < S9_CRAZY_LUT_CHANNELS; ++ch) {
         s9_crazy_lut_set_target_slot(&g_crazy_lut, ch, g_cfg.lut_slot[ch]);
@@ -1705,142 +1814,362 @@ static void crazy_lut_boot_setup(void) {
     /* Auto-detect: only activate Crazy LUTs 1024 (hooks + physical LUT key) when A:\LUTS\ has >= 1 LUT! */
     int found = s9_crazy_lut_scan_sd(&g_crazy_lut, &g_fs_ops, scratch, scratch_cap);
     if (found > 0) {
+        (void)s9_crazy_lut_fav_load_sd(&g_crazy_lut, &g_fs_ops, scratch, scratch_cap);
         (void)s9_crazy_lut_install_hooks();
         for (uint8_t ch = 0u; ch < S9_CRAZY_LUT_CHANNELS; ++ch) {
             if (g_cfg.lut_file[ch][0] != '\0') {
                 int32_t idx = s9_crazy_lut_find_by_filename(&g_crazy_lut, g_cfg.lut_file[ch]);
-                if (idx >= 0) {
-                    (void)s9_crazy_lut_load_from_sd(&g_crazy_lut, ch, idx,
-                                                    &g_fs_ops, scratch, scratch_cap);
-                }
+                (void)s9_crazy_lut_load_rel_path(&g_crazy_lut, ch, g_cfg.lut_file[ch], idx,
+                                                 &g_fs_ops, scratch, scratch_cap);
             }
         }
     }
     s9_crazy_lut_write_diag_log(&g_crazy_lut, &g_fs_ops);
 }
 
-void s9_venus_ui_job_c(void) {
-    g_state.ui_job_posted = 0u;
-
-    if (g_state.ui_close_req != 0u) {
-        g_state.ui_close_req = 0u;
-        bool was_dirty = g_menu.dirty;
-        g_menu.menu_open = false;
-        g_menu.active_tab = (uint8_t)S9_MENU_TAB_HDR;
-        g_menu.tab_focus = false;
-        g_menu.cfg_save_failed = false;
-        osd_close_layer();
-        (void)s9_venus_sync_aeb_drive();
-        if (was_dirty && g_state.fuse_busy == 0u) {
-            if (!save_cfg_to_sd() && osd_open_layer()) {
-                g_state.hud_hold_ticks = 4u;
-            }
-        }
-        if (g_crazy_lut.initialized && g_state.fuse_busy == 0u) {
-            s9_crazy_lut_write_diag_log(&g_crazy_lut, &g_fs_ops);
-        }
-        return;
+static bool str_eq_ascii(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + ('a' - 'A')) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + ('a' - 'A')) : *b;
+        if (ca != cb) return false;
+        a++;
+        b++;
     }
+    return (*a == '\0' && *b == '\0');
+}
 
-    uint8_t prev_mode = g_menu.cfg.mode;
-    bool changed = false;
-    for (;;) {
-        s9_hdr_key_t k = key_ring_pop();
-        if (k == S9_KEY_NONE) break;
-        if (s9_hdr_menu_handle_key(&g_menu, k)) {
-            changed = true;
+static bool lut_apply_idx_now(uint8_t ch_idx, int32_t catalog_idx) {
+    if (g_state.fuse_busy != 0u || !osd_ensure_pool() || !g_crazy_lut.initialized) {
+        g_menu.lut_status = 3u;
+        return false;
+    }
+    (void)s9_crazy_lut_install_hooks();
+    if (catalog_idx == -1) {
+        /* Always unload, restore clean stock name from 0x1107AD380, and refresh ISP! */
+        s9_crazy_lut_unload(&g_crazy_lut, ch_idx);
+        (void)s9_crazy_lut_trigger_isp_refresh();
+        g_menu.lut_status = 0u;
+        return true;
+    }
+    if (catalog_idx == -2) {
+        /* Virtual Favorites view: load directly by g_menu.lut_apply_rel_path */
+        const char *rp = g_menu.lut_apply_rel_path;
+        if (!rp[0]) {
+            g_menu.lut_status = 3u;
+            return false;
         }
+        if (g_crazy_lut.ch[ch_idx].active && str_eq_ascii(g_crazy_lut.ch[ch_idx].active_rel_path, rp)) {
+            g_menu.lut_status = 2u;
+            return true;
+        }
+        size_t scap = 0u;
+        uint8_t *sbuf = crazy_lut_scratch_buf(&scap);
+        int32_t cidx = s9_crazy_lut_find_by_filename(&g_crazy_lut, rp);
+        if (sbuf && scap >= 0x10000u &&
+            s9_crazy_lut_load_rel_path(&g_crazy_lut, ch_idx, rp, cidx,
+                                       &g_fs_ops, sbuf, scap) == S9_OK) {
+            g_menu.lut_status = 2u;
+            return true;
+        }
+        g_menu.lut_status = 3u;
+        return false;
     }
-
-    if (g_menu.aeb_learn_requested) {
-        g_menu.aeb_learn_requested = false;
-        s9_venus_learn_aeb_step();
-        sync_dcim_watermark_from_sd();
-        changed = true;
-    } else if (prev_mode == (uint8_t)S9_HDR_MODE_OFF &&
-               g_menu.cfg.mode != (uint8_t)S9_HDR_MODE_OFF) {
-        /* Advance DCF watermark past any photos taken while HDR_MODE was OFF! */
-        sync_dcim_watermark_from_sd();
+    if (catalog_idx < 0 || (uint32_t)catalog_idx >= g_crazy_lut.catalog.count || !g_crazy_lut.catalog.entries) {
+        g_menu.lut_status = 3u;
+        return false;
     }
+    const s9_lut_entry_t *ent = &g_crazy_lut.catalog.entries[catalog_idx];
+    if ((ent->flags & S9_LUT_FLAG_DIR) != 0U) {
+        return false;
+    }
+    /* Skip redundant SD read if this exact LUT is already active live! */
+    if (s9_crazy_lut_entry_is_active(&g_crazy_lut, ch_idx, ent)) {
+        g_menu.lut_status = 2u;
+        return true;
+    }
+    size_t scap = 0u;
+    uint8_t *sbuf = crazy_lut_scratch_buf(&scap);
+    if (sbuf && scap >= 0x10000u &&
+        s9_crazy_lut_load_from_sd(&g_crazy_lut, ch_idx, catalog_idx,
+                                  &g_fs_ops, sbuf, scap) == S9_OK) {
+        g_menu.lut_status = 2u;
+        return true;
+    }
+    g_menu.lut_status = 3u;
+    return false;
+}
 
-    if (g_menu.lut_rescan_requested) {
-        g_menu.lut_rescan_requested = false;
-        if (g_state.fuse_busy == 0u && osd_ensure_pool() && g_crazy_lut.initialized) {
+static void lut_restore_snapshot_now(void) {
+    if (!g_menu.lut_snapshot_valid) return;
+    g_menu.lut_snapshot_valid = false;
+    if (g_state.fuse_busy != 0u || !osd_ensure_pool() || !g_crazy_lut.initialized) return;
+
+    const s9_crazy_lut_channel_t *ch = &g_crazy_lut.ch[0];
+    if (g_menu.lut_snap_was_active == 0u) {
+        if (ch->active) {
+            s9_crazy_lut_unload(&g_crazy_lut, 0u);
+            (void)s9_crazy_lut_trigger_isp_refresh();
+        }
+        g_menu.lut_status = 0u;
+    } else if (g_menu.lut_snap_rel_path[0] != '\0') {
+        /* Only reload if current active LUT differs from pre-open snapshot */
+        bool same = (ch->active != 0u &&
+                     str_eq_ascii(ch->active_rel_path, g_menu.lut_snap_rel_path));
+        if (!same) {
             size_t scap = 0u;
             uint8_t *sbuf = crazy_lut_scratch_buf(&scap);
             if (sbuf && scap >= 0x10000u) {
-                (void)s9_crazy_lut_scan_sd(&g_crazy_lut, &g_fs_ops, sbuf, scap);
-                s9_crazy_lut_write_diag_log(&g_crazy_lut, &g_fs_ops);
+                int32_t idx = s9_crazy_lut_find_by_filename(&g_crazy_lut, g_menu.lut_snap_rel_path);
+                (void)s9_crazy_lut_load_rel_path(&g_crazy_lut, 0u, g_menu.lut_snap_rel_path,
+                                                 idx, &g_fs_ops, sbuf, scap);
             }
         }
-        changed = true;
+        g_menu.lut_status = 2u;
     }
+}
 
-    if (g_menu.lut_apply_requested) {
-        g_menu.lut_apply_requested = false;
-        if (g_state.fuse_busy == 0u && osd_ensure_pool() && g_crazy_lut.initialized) {
-            uint8_t ch_idx = (uint8_t)(g_menu.lut_apply_ch & 1u);
-            (void)s9_crazy_lut_install_hooks();
-            if (g_menu.lut_apply_idx < 0) {
-                s9_crazy_lut_unload(&g_crazy_lut, ch_idx);
-                (void)s9_crazy_lut_trigger_isp_refresh();
-                g_menu.lut_status = 0u;
-            } else {
+/* Wait up to ~120ms for fast-scrolling keys before triggering SD LUT preview load. */
+static bool lut_debounce_wait_interrupted(void) {
+#if defined(S9_TARGET_VENUS_AARCH64)
+    uint64_t frq = s9_effective_cntfrq();
+    if (frq == 0ULL) return false;
+    uint64_t wait_ticks = (frq * 120ULL) / 1000ULL;
+    uint64_t t0 = s9_aarch64_read_cntvct();
+    while ((s9_aarch64_read_cntvct() - t0) < wait_ticks) {
+        if (g_key_head != g_key_tail || g_state.ui_close_req != 0u) {
+            return true;
+        }
+        __asm__ volatile("yield" ::: "memory");
+    }
+#endif
+    return false;
+}
+
+void s9_venus_ui_job_c(void) {
+    g_state.ui_job_posted = 0u;
+
+    for (;;) {
+        if (g_state.ui_close_req != 0u) {
+            g_state.ui_close_req = 0u;
+            /* Half-press shutter commits whatever live preview is on screen so user can shoot immediately */
+            bool was_dirty = g_menu.dirty || g_menu.lut_snapshot_valid;
+            g_menu.menu_open = false;
+            g_menu.active_tab = (uint8_t)S9_MENU_TAB_HDR;
+            g_menu.tab_focus = false;
+            g_menu.lut_preview_requested = false;
+            g_menu.lut_cancel_requested = false;
+            g_menu.lut_commit_requested = false;
+            g_menu.lut_open_native_requested = false;
+            g_menu.lut_snapshot_valid = false;
+            g_menu.cfg_save_failed = false;
+            g_lut_hold_state = 0u;
+            g_set_hold_state = 0u;
+            osd_close_layer();
+            (void)s9_venus_sync_aeb_drive();
+            if (was_dirty && g_state.fuse_busy == 0u) {
+                if (!save_cfg_to_sd() && osd_open_layer()) {
+                    g_state.hud_hold_ticks = 4u;
+                }
+            }
+            if (g_crazy_lut.initialized && g_state.fuse_busy == 0u) {
+                s9_crazy_lut_write_diag_log(&g_crazy_lut, &g_fs_ops);
+            }
+            return;
+        }
+
+        uint8_t prev_mode = g_menu.cfg.mode;
+        bool changed = false;
+        for (;;) {
+            s9_hdr_key_t k = key_ring_pop();
+            if (k == S9_KEY_NONE) break;
+            if (s9_hdr_menu_handle_key(&g_menu, k)) {
+                changed = true;
+            }
+        }
+
+        if (g_menu.aeb_learn_requested) {
+            g_menu.aeb_learn_requested = false;
+            s9_venus_learn_aeb_step();
+            sync_dcim_watermark_from_sd();
+            changed = true;
+        } else if (prev_mode == (uint8_t)S9_HDR_MODE_OFF &&
+                   g_menu.cfg.mode != (uint8_t)S9_HDR_MODE_OFF) {
+            /* Advance DCF watermark past any photos taken while HDR_MODE was OFF! */
+            sync_dcim_watermark_from_sd();
+        }
+
+        if (g_menu.lut_dir_enter_requested) {
+            g_menu.lut_dir_enter_requested = false;
+            if (g_state.fuse_busy == 0u && osd_ensure_pool() && g_crazy_lut.initialized) {
                 size_t scap = 0u;
                 uint8_t *sbuf = crazy_lut_scratch_buf(&scap);
                 if (sbuf && scap >= 0x10000u &&
-                    s9_crazy_lut_load_from_sd(&g_crazy_lut, ch_idx, g_menu.lut_apply_idx,
-                                              &g_fs_ops, sbuf, scap) == S9_OK) {
-                    g_menu.lut_status = 2u;
-                } else {
-                    g_menu.lut_status = 3u;
+                    s9_crazy_lut_enter_dir(&g_crazy_lut, g_menu.lut_dir_target,
+                                           g_menu.lut_cursor, g_menu.lut_scroll,
+                                           &g_fs_ops, sbuf, scap)) {
+                    g_menu.lut_cursor = 0u;
+                    g_menu.lut_scroll = 0u;
+                    /* If first item inside the entered folder is a LUT file, queue live preview! */
+                    if (g_crazy_lut.catalog.count > 0u && g_crazy_lut.catalog.entries != NULL &&
+                        (g_crazy_lut.catalog.entries[0].flags & S9_LUT_FLAG_DIR) == 0u) {
+                        g_menu.lut_apply_ch = 0u;
+                        g_menu.lut_apply_idx = 0;
+                        g_menu.lut_preview_requested = true;
+                    }
                 }
             }
-            s9_crazy_lut_write_diag_log(&g_crazy_lut, &g_fs_ops);
-        } else {
-            g_menu.lut_status = 3u;
+            changed = true;
         }
-        changed = true;
-    }
 
-    if (!changed && !g_osd.is_open) return;
-
-    if (g_menu.cfg.raw14_en != g_state.last_raw14_en) {
-        (void)s9_venus_apply_raw14(g_menu.cfg.raw14_en != 0u);
-    }
-
-    if (g_menu.menu_open) {
-        if (!g_osd.is_open) {
-            if (!osd_open_layer()) {
-                g_menu.menu_open = false;
-                g_ui_hook_open = 0u;
-            }
-        } else {
-            (void)osd_present_current();
-        }
-    } else {
-        g_ui_hook_open = 0u;
-        if (g_osd.is_open && g_menu.busy != S9_HDR_FUSING) {
-            osd_close_layer();
-        } else if (g_osd.is_open) {
-            (void)osd_present_current();
-        }
-        (void)s9_venus_sync_aeb_drive();
-        if (g_menu.dirty && g_state.fuse_busy == 0u) {
-            if (!save_cfg_to_sd()) {
-                g_state.hud_hold_ticks = 4u;
-                if (!g_osd.is_open) {
-                    (void)osd_open_layer();
-                } else {
-                    (void)osd_present_hud_only();
+        if (g_menu.lut_dir_leave_requested) {
+            g_menu.lut_dir_leave_requested = false;
+            if (g_state.fuse_busy == 0u && osd_ensure_pool() && g_crazy_lut.initialized) {
+                size_t scap = 0u;
+                uint8_t *sbuf = crazy_lut_scratch_buf(&scap);
+                uint16_t prev_cur = 0u, prev_scr = 0u;
+                if (sbuf && scap >= 0x10000u &&
+                    s9_crazy_lut_leave_dir(&g_crazy_lut, &prev_cur, &prev_scr,
+                                           &g_fs_ops, sbuf, scap)) {
+                    g_menu.lut_cursor = prev_cur;
+                    g_menu.lut_scroll = prev_scr;
                 }
             }
+            changed = true;
         }
-        if (g_crazy_lut.initialized && g_state.fuse_busy == 0u) {
+
+        if (g_menu.lut_rescan_requested) {
+            g_menu.lut_rescan_requested = false;
+            if (g_state.fuse_busy == 0u && osd_ensure_pool() && g_crazy_lut.initialized) {
+                size_t scap = 0u;
+                uint8_t *sbuf = crazy_lut_scratch_buf(&scap);
+                if (sbuf && scap >= 0x10000u) {
+                    (void)s9_crazy_lut_scan_sd(&g_crazy_lut, &g_fs_ops, sbuf, scap);
+                    s9_crazy_lut_write_diag_log(&g_crazy_lut, &g_fs_ops);
+                }
+            }
+            changed = true;
+        }
+
+        if (g_menu.lut_fav_save_requested) {
+            g_menu.lut_fav_save_requested = false;
+            if (g_state.fuse_busy == 0u && osd_ensure_pool() && g_crazy_lut.initialized) {
+                size_t scap = 0u;
+                uint8_t *sbuf = crazy_lut_scratch_buf(&scap);
+                if (sbuf && scap >= 0x1000u) {
+                    (void)s9_crazy_lut_fav_save_sd(&g_crazy_lut, &g_fs_ops, sbuf, scap);
+                }
+            }
+            changed = true;
+        }
+
+        if (g_menu.lut_cancel_requested) {
+            g_menu.lut_cancel_requested = false;
+            g_menu.lut_preview_requested = false;
+            g_menu.lut_commit_requested = false;
+            lut_restore_snapshot_now();
+            changed = true;
+        }
+
+        if (g_menu.lut_commit_requested || g_menu.lut_apply_requested) {
+            g_menu.lut_commit_requested = false;
+            g_menu.lut_apply_requested = false;
+            g_menu.lut_preview_requested = false;
+            (void)lut_apply_idx_now((uint8_t)(g_menu.lut_apply_ch & 1u), g_menu.lut_apply_idx);
             s9_crazy_lut_write_diag_log(&g_crazy_lut, &g_fs_ops);
+            changed = true;
         }
-        if (g_menu.fuse_now_requested) {
-            post_fuse_worker();
+
+        if (!changed && !g_osd.is_open && !g_menu.lut_preview_requested) return;
+
+        if (g_menu.cfg.raw14_en != g_state.last_raw14_en) {
+            (void)s9_venus_apply_raw14(g_menu.cfg.raw14_en != 0u);
+        }
+
+        if (g_menu.menu_open) {
+            if (!g_osd.is_open) {
+                if (!osd_open_layer()) {
+                    g_menu.menu_open = false;
+                    g_ui_hook_open = 0u;
+                    return;
+                }
+            } else {
+                (void)osd_present_current();
+            }
+
+            /* Debounced real-time 60fps LUT preview: cursor already rendered above with 0ms lag! */
+            if (g_menu.lut_preview_requested && g_menu.active_tab == (uint8_t)S9_MENU_TAB_LUT) {
+                if (lut_debounce_wait_interrupted()) {
+                    continue; /* User kept scrolling/tapping — process new keys immediately! */
+                }
+                g_menu.lut_preview_requested = false;
+                g_menu.lut_status = 1u;
+                (void)osd_present_current();
+                (void)lut_apply_idx_now((uint8_t)(g_menu.lut_apply_ch & 1u), g_menu.lut_apply_idx);
+                (void)osd_present_current();
+                if (g_key_head != g_key_tail || g_state.ui_close_req != 0u) {
+                    continue;
+                }
+            }
+            return;
+        } else {
+            g_ui_hook_open = 0u;
+            g_lut_hold_state = 0u;
+            g_set_hold_state = 0u;
+            if (g_osd.is_open && g_menu.busy != S9_HDR_FUSING) {
+                osd_close_layer();
+            } else if (g_osd.is_open) {
+                (void)osd_present_current();
+            }
+            (void)s9_venus_sync_aeb_drive();
+            if (g_menu.dirty && g_state.fuse_busy == 0u) {
+                if (!save_cfg_to_sd()) {
+                    g_state.hud_hold_ticks = 4u;
+                    if (!g_osd.is_open) {
+                        (void)osd_open_layer();
+                    } else {
+                        (void)osd_present_hud_only();
+                    }
+                }
+            }
+            if (g_crazy_lut.initialized && g_state.fuse_busy == 0u) {
+                s9_crazy_lut_write_diag_log(&g_crazy_lut, &g_fs_ops);
+            }
+            if (g_menu.fuse_now_requested) {
+                post_fuse_worker();
+            }
+            if (g_menu.lut_open_native_requested) {
+                g_menu.lut_open_native_requested = false;
+#if defined(S9_TARGET_VENUS_AARCH64)
+                /* Allow ~15ms for stock GC355 OSD restore before posting native LUT press+release */
+                uint64_t frq = s9_effective_cntfrq();
+                if (frq > 0ULL) {
+                    uint64_t wait_t = (frq * 15ULL) / 1000ULL;
+                    uint64_t t0 = s9_aarch64_read_cntvct();
+                    while ((s9_aarch64_read_cntvct() - t0) < wait_t) {
+                        __asm__ volatile("yield" ::: "memory");
+                    }
+                }
+                uint32_t press_pkt[S9_HWKEY_PKT_BYTES / 4u];
+                uint32_t rel_pkt[S9_HWKEY_PKT_BYTES / 4u];
+                memcpy(press_pkt, g_lut_handoff_pkt, S9_HWKEY_PKT_BYTES);
+                press_pkt[8]  |= S9_HWKEY_B2_LUT;
+                press_pkt[9]  |= S9_HWKEY_B2_LUT;
+                press_pkt[10]  = 0u;
+                press_pkt[11]  = 0u;
+
+                memcpy(rel_pkt, press_pkt, S9_HWKEY_PKT_BYTES);
+                rel_pkt[8]    &= ~S9_HWKEY_B2_LUT;
+                rel_pkt[9]     = 0u;
+                rel_pkt[10]    = 0u;
+                rel_pkt[11]    = S9_HWKEY_B2_LUT;
+
+                fw_key_dispatch_fn dispatch = (fw_key_dispatch_fn)(uintptr_t)S9_FW0210_P06_KEY_TARGET_ADDR;
+                dispatch(1u, press_pkt);
+                dispatch(1u, rel_pkt);
+#endif
+            }
+            return;
         }
     }
 }
@@ -1876,6 +2205,9 @@ void s9_venus_warm_boot_c(void) {
     g_osd.fast_dma_cap = 0u;
     g_osd.crazy_lut_buf = NULL;
     g_osd.crazy_lut_cap = 0u;
+    g_osd.ext_font_buf = NULL;
+    g_osd.ext_font_cap = 0u;
+    s9_hdr_osd_set_ext_font(NULL, 0u);
     g_osd.ram_stage_buf = NULL;
     g_osd.ram_stage_cap = 0u;
     g_osd.smp_scratch_buf = NULL;
@@ -1930,13 +2262,26 @@ void s9_venus_tick_c(void) {
 
     if (g_state.boot_done == 0u) return;
 
+    /* 1 Hz backstop for physical SET long-press (>=450ms -> Favorite toggle) inside LUT sidebar */
+    if (g_ui_hook_open != 0u && g_set_hold_state == 1u &&
+        g_menu.active_tab == (uint8_t)S9_MENU_TAB_LUT) {
+        uint64_t frq = s9_effective_cntfrq();
+        uint64_t now = s9_aarch64_read_cntvct();
+        if (frq > 0ULL && (((now - g_set_press_t0) * 1000ULL) / frq) >= S9_SET_LONG_PRESS_MS) {
+            g_set_hold_state = 2u;
+            key_ring_push(S9_KEY_FAV_TOGGLE);
+            schedule_ui_job();
+        }
+    }
+
     /* 1 Hz backstop for physical LUT long-press in case key-scan packet only fires on press/release */
     if (g_ui_hook_open == 0u && g_lut_hold_state == 1u &&
         g_state.fuse_busy == 0u && g_crazy_lut.initialized && g_crazy_lut.catalog.count > 0u) {
         uint64_t frq = s9_effective_cntfrq();
         uint64_t now = s9_aarch64_read_cntvct();
         if (frq > 0ULL && (((now - g_lut_press_t0) * 1000ULL) / frq) >= S9_LUT_LONG_PRESS_MS) {
-            g_lut_hold_state = 3u;
+            /* Release is already drained by g_drain_b[2] + g_wake_key_held; never leave a stale state! */
+            g_lut_hold_state = 0u;
             g_ui_hook_open = 1u;
             g_wake_key_held = 1u;
             g_drain_b[2] |= S9_HWKEY_B2_LUT;
@@ -3046,6 +3391,7 @@ static int execute_three_jpeg_fuse(const char *j0, const char *j1, const char *j
         jcfg.smp_opt = can_smp_jpg ? &jpg_smp : NULL;
         jcfg.fast_fuse = (g_menu.cfg.fast_fuse != 0u);
         jcfg.ultra_hdr = (g_menu.cfg.ultra_hdr != 0u);
+        jcfg.hdr_headroom_ev = (g_menu.cfg.ultra_hdr >= 2u) ? 3.2f : 0.0f;
         rc = s9_jpeg_fuse_streams(g_in_io, &g_out_io, &jcfg, &tracked, &g_jpeg_stats);
     }
 
@@ -3908,7 +4254,7 @@ static bool fuse_latest_dcim_bracket(bool manual_request) {
         sb_str(&sb, " RAW14_HW="); sb_u64(&sb, g_state.raw14_status);
         sb_str(&sb, " AEB_HW=");   sb_u64(&sb, g_state.aeb_hw_state);
         sb_str(&sb, " FAST_FUSE="); sb_u64(&sb, g_menu.cfg.fast_fuse ? 1u : 0u);
-        sb_str(&sb, " ULTRA_HDR="); sb_u64(&sb, g_menu.cfg.ultra_hdr ? 1u : 0u);
+        sb_str(&sb, " ULTRA_HDR="); sb_u64(&sb, (uint64_t)(g_menu.cfg.ultra_hdr % 3u));
         if (do_jpg) {
             sb_str(&sb, " SMP_JPG="); sb_u64(&sb, g_jpeg_stats.smp_workers_used ? g_jpeg_stats.smp_workers_used : 1u);
             if (g_jpeg_stats.gainmap_bytes > 0u) {

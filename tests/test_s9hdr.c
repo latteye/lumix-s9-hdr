@@ -1481,7 +1481,7 @@ static void test_venus_fw0210_platform_and_menu(void) {
     mst.menu_open = true;
     mst.auto_triggered = true;
     mst.cursor = 0U;
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_UP) && mst.cursor == 12U, "13-row 2-page HDR menu wraps 0 -> 12");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_UP) && mst.cursor == 11U, "12-row 2-page HDR menu wraps 0 -> 11");
     /* Row 10 (ULTRA HDR): defaults OFF, toggles ON/OFF, persists in binary cfg */
     mst.cursor = 10U;
     CHECK(mst.cfg.ultra_hdr == 0U, "ultra_hdr defaults OFF");
@@ -1496,7 +1496,8 @@ static void test_venus_fw0210_platform_and_menu(void) {
         CHECK(s9_hdr_cfg_load(&uio, &uload) == S9_OK && uload.ultra_hdr == 1U, "load ultra_hdr=1 persisted");
         s9_io_mem_destroy(&umem);
     }
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && mst.cfg.ultra_hdr == 0U, "ultra_hdr toggles back OFF");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && mst.cfg.ultra_hdr == 2U, "ultra_hdr cycles to STRONG (2)");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && mst.cfg.ultra_hdr == 0U, "ultra_hdr cycles back OFF (0)");
     /* Row 9 (FAST FUSE / 极速合成): defaults OFF, toggles ON/OFF, persists in binary cfg, wires fuse config */
     mst.cursor = 9U;
     CHECK(mst.cfg.fast_fuse == 0U, "fast_fuse defaults OFF");
@@ -1612,28 +1613,28 @@ static void test_venus_fw0210_platform_and_menu(void) {
         mst.progress_pct = 62u;
         s9_hdr_osd_render(fb, S9_FW0210_OSD_WIDTH, S9_FW0210_OSD_HEIGHT, &mst);
         CHECK(fb[120u * S9_FW0210_OSD_WIDTH + 140u] == 0x00000000U, "menu panel hidden during HUD-only mode");
-        CHECK((fb[24u * S9_FW0210_OSD_WIDTH + 800u] >> 24) >= 0xD0U, "top row (RW2 HDR) visible in dual HUD pill");
-        CHECK((fb[72u * S9_FW0210_OSD_WIDTH + 800u] >> 24) >= 0xD0U, "second row (JPG HDR) visible in dual HUD pill");
+        CHECK((fb[66u * S9_FW0210_OSD_WIDTH + 800u] >> 24) >= 0xD0U, "top row (RW2 HDR) visible in dual HUD pill");
+        CHECK((fb[114u * S9_FW0210_OSD_WIDTH + 800u] >> 24) >= 0xD0U, "second row (JPG HDR) visible in dual HUD pill");
 
-        /* Dirty-rect HUD renderer updates rows 14..88 cleanly without touching rows outside [y0, y1) */
+        /* Dirty-rect HUD renderer updates rows 56..130 cleanly without touching rows outside [y0, y1) */
         mst.rw2_active = 0u;
         mst.jpg_active = 1u;
         mst.jpg_pct = 88u;
         uint32_t dy0 = 0u, dy1 = 0u;
-        fb[100u * S9_FW0210_OSD_WIDTH + 100u] = 0x12345678U;
+        fb[150u * S9_FW0210_OSD_WIDTH + 100u] = 0x12345678U;
         s9_hdr_osd_render_hud_only(fb, S9_FW0210_OSD_WIDTH, S9_FW0210_OSD_HEIGHT, &mst, &dy0, &dy1);
-        CHECK(dy0 == 14u && dy1 == 88u, "HUD dirty rect spans rows [14..88)");
-        CHECK(fb[72u * S9_FW0210_OSD_WIDTH + 800u] == 0x00000000U, "switching dual->single HUD clears lower rows cleanly");
-        CHECK(fb[100u * S9_FW0210_OSD_WIDTH + 100u] == 0x12345678U, "HUD dirty-rect render leaves row 100 untouched");
+        CHECK(dy0 == 56u && dy1 == 130u, "HUD dirty rect spans rows [56..130)");
+        CHECK(fb[114u * S9_FW0210_OSD_WIDTH + 800u] == 0x00000000U, "switching dual->single HUD clears lower rows cleanly");
+        CHECK(fb[150u * S9_FW0210_OSD_WIDTH + 100u] == 0x12345678U, "HUD dirty-rect render leaves row 150 untouched");
 
         /* P1-4 / P1-5 HUD states: S9_HDR_CLEAN_WARN & cfg_save_failed render amber/red alert pills cleanly */
         mst.busy = S9_HDR_CLEAN_WARN;
         s9_hdr_osd_render_hud_only(fb, S9_FW0210_OSD_WIDTH, S9_FW0210_OSD_HEIGHT, &mst, &dy0, &dy1);
-        CHECK((fb[24u * S9_FW0210_OSD_WIDTH + 800u] >> 24) >= 0xD0U, "S9_HDR_CLEAN_WARN HUD pill visible");
+        CHECK((fb[66u * S9_FW0210_OSD_WIDTH + 800u] >> 24) >= 0xD0U, "S9_HDR_CLEAN_WARN HUD pill visible");
         mst.busy = S9_HDR_IDLE;
         mst.cfg_save_failed = true;
         s9_hdr_osd_render_hud_only(fb, S9_FW0210_OSD_WIDTH, S9_FW0210_OSD_HEIGHT, &mst, &dy0, &dy1);
-        CHECK((fb[24u * S9_FW0210_OSD_WIDTH + 800u] >> 24) >= 0xD0U, "cfg_save_failed HUD pill visible");
+        CHECK((fb[66u * S9_FW0210_OSD_WIDTH + 800u] >> 24) >= 0xD0U, "cfg_save_failed HUD pill visible");
         mst.cfg_save_failed = false;
         free(fb);
     }
@@ -1810,7 +1811,7 @@ static void test_jpeg_fine_align_and_smp(void) {
     s9_io_mem_destroy(&out_f1);
     s9_io_mem_destroy(&out_f2);
 
-    /* Ultra HDR (ISO/IEC 21496-1 + GContainer XMP + 3-entry MPF + 1/8-res Gain Map) */
+    /* Ultra HDR (ISO/IEC 21496-1 + GContainer XMP + Lumix-Lab-safe 2-entry MPF + 1/8-res Gain Map) */
     {
         s9_mem_io_state_t out_u1, out_u2;
         s9_io_t oio_u1, oio_u2;
@@ -1826,18 +1827,20 @@ static void test_jpeg_fine_align_and_smp(void) {
         s9_jpeg_fuse_stats_t st_u1, st_u2;
         CHECK(s9_jpeg_fuse_streams(jio1, &oio_u1, &jcfg_u1, s9_alloc_default(), &st_u1) == S9_OK, "1-core Ultra HDR JPG");
         CHECK(s9_jpeg_fuse_streams(jio2, &oio_u2, &jcfg_u2, &ta_u, &st_u2) == S9_OK, "2-core SMP Ultra HDR JPG");
-        CHECK(st_u2.gainmap_bytes > 500u && st_u2.mpf_preview_bytes > 0u,
-              "Ultra HDR emits Gain Map + keeps MPF preview");
+        CHECK(st_u2.gainmap_bytes > 500u && st_u2.mpf_preview_bytes == 0u,
+              "Ultra HDR emits Gain Map and omits redundant MPF2 preview (2-entry MPF)");
         CHECK(tr_u.current_bytes == 0u && tr_u.peak_bytes < 464u * 1024u, "Ultra HDR SMP peak heap < 464 KiB");
         CHECK(out_u1.size == out_u2.size && memcmp(out_u1.data, out_u2.data, out_u1.size) == 0,
               "Ultra HDR 2-core SMP JPEG is 100% BIT-IDENTICAL to 1-core!");
-        /* Structural check: Lumix-Lab-safe Panasonic 2-entry native MPF, GContainer XMP, no primary ISO APP2, valid Gain Map */
+        /* Structural check: Lumix-Lab-safe 2-entry MPF (Primary + GainMap), Primary ISO 21496-1 APP2, flush Gain Map */
         size_t gm_off = out_u2.size - (size_t)st_u2.gainmap_bytes;
-        CHECK(gm_off > 1024u && out_u2.data[gm_off] == 0xFFu && out_u2.data[gm_off + 1u] == 0xD8u &&
+        CHECK(gm_off == (size_t)st_u2.primary_bytes &&
+              out_u2.data[gm_off - 2u] == 0xFFu && out_u2.data[gm_off - 1u] == 0xD9u &&
+              out_u2.data[gm_off] == 0xFFu && out_u2.data[gm_off + 1u] == 0xD8u &&
               out_u2.data[out_u2.size - 2u] == 0xFFu && out_u2.data[out_u2.size - 1u] == 0xD9u,
-              "Ultra HDR Gain Map appended with valid SOI/EOI");
+              "Ultra HDR Gain Map immediately follows Primary EOI with valid SOI/EOI");
         bool has_gcont = false, has_xpacket = false, has_rating = false;
-        bool has_iso_pri = false, has_iso_gm = false, has_hdrgm = false;
+        bool has_iso_pri = false, has_iso_gm = false, has_hdrgm = false, has_oplus = false;
         size_t pos_mpf = 0u;
         for (size_t p = 0; p + 28u < 65536u && p + 28u < out_u2.size; ++p) {
             if (memcmp(out_u2.data + p, "Item:Semantic=\"GainMap\"", 23u) == 0) has_gcont = true;
@@ -1847,17 +1850,31 @@ static void test_jpeg_fine_align_and_smp(void) {
             if (memcmp(out_u2.data + p, "urn:iso:std:iso:ts:21496:-1", 27u) == 0) has_iso_pri = true;
         }
         CHECK(has_xpacket && has_rating, "Ultra HDR primary XMP preserves <?xpacket> + <xmp:Rating>0</xmp:Rating>");
-        CHECK(pos_mpf > 0u && !has_iso_pri,
-              "Ultra HDR preserves native Panasonic APP2 MPF without primary APP2 ISO21496-1");
-        CHECK(out_u2.data[pos_mpf + 4u + 30u] == 2u && out_u2.data[pos_mpf + 4u + 31u] == 0u &&
-              out_u2.data[pos_mpf + 4u + 50u + 12u] == 2u && out_u2.data[pos_mpf + 4u + 50u + 13u] == 0u,
-              "Ultra HDR preserves native 2-entry MPF (NumberOfImages=2, dep1=2)");
+        CHECK(pos_mpf > 0u && has_iso_pri,
+              "Ultra HDR emits 2-entry APP2 MPF + Primary APP2 ISO/IEC 21496-1");
+        size_t tiff_off = pos_mpf + 4u;
+        uint32_t e1_attr = (uint32_t)out_u2.data[tiff_off + 66u] |
+                           ((uint32_t)out_u2.data[tiff_off + 67u] << 8) |
+                           ((uint32_t)out_u2.data[tiff_off + 68u] << 16) |
+                           ((uint32_t)out_u2.data[tiff_off + 69u] << 24);
+        uint32_t e1_sz   = (uint32_t)out_u2.data[tiff_off + 70u] |
+                           ((uint32_t)out_u2.data[tiff_off + 71u] << 8) |
+                           ((uint32_t)out_u2.data[tiff_off + 72u] << 16) |
+                           ((uint32_t)out_u2.data[tiff_off + 73u] << 24);
+        uint32_t e1_off  = (uint32_t)out_u2.data[tiff_off + 74u] |
+                           ((uint32_t)out_u2.data[tiff_off + 75u] << 8) |
+                           ((uint32_t)out_u2.data[tiff_off + 76u] << 16) |
+                           ((uint32_t)out_u2.data[tiff_off + 77u] << 24);
+        CHECK(out_u2.data[tiff_off + 30u] == 2u && out_u2.data[tiff_off + 31u] == 0u &&
+              e1_attr == 0u && e1_sz == st_u2.gainmap_bytes && tiff_off + (size_t)e1_off == gm_off,
+              "Ultra HDR 2-entry MPF Entry1 points directly to Gain Map with attr=0");
         for (size_t p = gm_off; p + 28u < out_u2.size; ++p) {
             if (memcmp(out_u2.data + p, "urn:iso:std:iso:ts:21496:-1", 27u) == 0) has_iso_gm = true;
             if (memcmp(out_u2.data + p, "hdrgm:Version", 13u) == 0) has_hdrgm = true;
+            if (memcmp(out_u2.data + p, "hdrgm:OplusScale=\"", 18u) == 0) has_oplus = true;
         }
-        CHECK(has_gcont && has_iso_gm && has_hdrgm,
-              "Ultra HDR contains GContainer XMP + GainMap ISO 21496-1 APP2 + hdrgm XMP");
+        CHECK(has_gcont && has_iso_gm && has_hdrgm && has_oplus,
+              "Ultra HDR contains GContainer XMP + GainMap ISO 21496-1 APP2 + hdrgm/OplusScale XMP");
         printf("  -> Ultra HDR 2-core SMP: total=%zu B | gm=%u B | preview=%u B | peak_heap=%zu B\n",
                out_u2.size, st_u2.gainmap_bytes, st_u2.mpf_preview_bytes, tr_u.peak_bytes);
         s9_io_mem_destroy(&out_u1);
@@ -1969,7 +1986,7 @@ static void test_crazy_luts_engine(void) {
 
     /* 4. 1024-slot SD catalog: capacity, dedup, INDEX.TXT parsing, and sorting */
     s9_lut_entry_t *entries = (s9_lut_entry_t *)malloc(S9_LUT_MAX_SLOTS * sizeof(s9_lut_entry_t));
-    CHECK(entries != NULL && sizeof(s9_lut_entry_t) == 64u, "Catalog entry is exact 64 bytes (64 KiB for 1024)");
+    CHECK(entries != NULL && sizeof(s9_lut_entry_t) == 128u, "Catalog entry is exact 128 bytes (128 KiB for 1024)");
     if (entries) {
         s9_lut_catalog_t cat;
         s9_lut_catalog_init(&cat, entries, S9_LUT_MAX_SLOTS);
@@ -2142,10 +2159,86 @@ static void test_crazy_lut_manager_and_browser(void) {
           strcmp(extracted, "Velvia50.cube") == 0,
           "DFS extractor parsed UTF-16LE filename");
 
-    /* Populate 25 catalog entries out of order and sort alphabetically */
+    /* DFS directory extraction (FAT ATTR_DIRECTORY = 0x10) */
+    memset(dfs_entry, 0, sizeof(dfs_entry));
+    memcpy(dfs_entry + 0x00, "FujiFilm", 8u);
+    dfs_entry[S9_FW0210_DFS_FIND_ATTR_OFF] = 0x10u;
+    bool dfs_is_dir = false;
+    CHECK(s9_crazy_lut_extract_dfs_entry(dfs_entry, extracted, sizeof(extracted), &dfs_is_dir) &&
+          dfs_is_dir && strcmp(extracted, "FujiFilm") == 0,
+          "DFS extractor parsed subdirectory (attr=0x10) cleanly");
+    CHECK(!s9_crazy_lut_extract_dfs_name(dfs_entry, extracted, sizeof(extracted)),
+          "Legacy DFS filename extractor still skips directories");
+
+    /* Chinese UTF-8 filename & Chinese UTF-8 subdirectory extraction */
+    {
+        const char *cn_dir = "\xE8\x83\xB6\xE7\x89\x87\xE6\xA8\xA1\xE6\x8B\x9F"; /* 胶片模拟 */
+        memset(dfs_entry, 0, sizeof(dfs_entry));
+        memcpy(dfs_entry + 0x00, cn_dir, strlen(cn_dir));
+        dfs_entry[S9_FW0210_DFS_FIND_ATTR_OFF] = 0x10u;
+        dfs_is_dir = false;
+        CHECK(s9_crazy_lut_extract_dfs_entry(dfs_entry, extracted, sizeof(extracted), &dfs_is_dir) &&
+              dfs_is_dir && strcmp(extracted, cn_dir) == 0,
+              "DFS extractor parsed UTF-8 Chinese subdirectory name");
+
+        const char *cn_lut = "\xE5\xAF\x8C\xE5\xA3\xAB\xE8\xB4\x9F\xE7\x89\x87.cube"; /* 富士负片.cube */
+        memset(dfs_entry, 0, sizeof(dfs_entry));
+        memcpy(dfs_entry + 0x00, cn_lut, strlen(cn_lut));
+        dfs_is_dir = true;
+        CHECK(s9_crazy_lut_extract_dfs_entry(dfs_entry, extracted, sizeof(extracted), &dfs_is_dir) &&
+              !dfs_is_dir && strcmp(extracted, cn_lut) == 0,
+              "DFS extractor parsed UTF-8 Chinese .cube filename");
+
+        /* UTF-16LE Chinese .cube filename -> UTF-8 conversion */
+        memset(dfs_entry, 0, sizeof(dfs_entry));
+        const uint16_t cn_u16[] = { 0x5BCCu, 0x58EBu, '.', 'c', 'u', 'b', 'e', 0u }; /* 富士.cube */
+        for (size_t i = 0u; cn_u16[i] != 0u; ++i) {
+            dfs_entry[i * 2u]     = (uint8_t)(cn_u16[i] & 0xFFu);
+            dfs_entry[i * 2u + 1u] = (uint8_t)(cn_u16[i] >> 8);
+        }
+        dfs_is_dir = true;
+        CHECK(s9_crazy_lut_extract_dfs_entry(dfs_entry, extracted, sizeof(extracted), &dfs_is_dir) &&
+              !dfs_is_dir && strcmp(extracted, "\xE5\xAF\x8C\xE5\xA3\xAB.cube") == 0,
+              "DFS extractor converted UTF-16LE Chinese .cube filename to UTF-8");
+    }
+
+    /* External S9FT v2 (24x24) font registration & O(1) Chinese glyph rendering */
+    {
+        uint8_t mini_font[16u + 72u];
+        memset(mini_font, 0, sizeof(mini_font));
+        mini_font[0] = 'S'; mini_font[1] = '9'; mini_font[2] = 'F'; mini_font[3] = 'T';
+        mini_font[4] = 2u;  mini_font[6] = 24u; mini_font[8] = 24u;
+        mini_font[10] = 0xCCu; mini_font[11] = 0x5Bu; /* first_cp = 0x5BCC (富) */
+        mini_font[12] = 1u;                           /* count = 1 */
+        memset(mini_font + 16u, 0xFF, 72u);           /* solid 24x24 test glyph */
+        s9_hdr_osd_set_ext_font(mini_font, sizeof(mini_font));
+        s9_hdr_osd_set_ext_font(NULL, 0u);
+    }
+
+    /* Favorites FAVORITE.TXT parse / toggle / serialize round-trip */
+    {
+        const char *fav_txt = "# header\r\nFuji/Alpha.cub\r\n\xE5\xBE\x95\xE5\x8D\xA1\\Test.cube\r\n../evil.cube\r\n";
+        CHECK(s9_crazy_lut_fav_parse(&g_crazy_lut, fav_txt, strlen(fav_txt)) == 2u,
+              "FAVORITE.TXT parser loaded 2 valid entries and rejected traversal");
+        CHECK(s9_crazy_lut_is_fav(&g_crazy_lut, "Fuji\\Alpha.cub"),
+              "FAVORITE.TXT normalized slashes and matched case-insensitively");
+        CHECK(s9_crazy_lut_fav_toggle(&g_crazy_lut, "Fuji\\Alpha.cub") == -1 && g_crazy_lut.fav_count == 1u,
+              "Toggle removed existing favorite");
+        CHECK(s9_crazy_lut_fav_toggle(&g_crazy_lut, "Alpha.cub") == +1 && g_crazy_lut.fav_count == 2u,
+              "Toggle added new favorite");
+        char fmt[512];
+        size_t flen = s9_crazy_lut_fav_format(&g_crazy_lut, fmt, sizeof(fmt));
+        CHECK(flen > 0u && strstr(fmt, "Alpha.cub\r\n") != NULL,
+              "FAVORITE.TXT formatter serialized favorites cleanly");
+        g_crazy_lut.fav_count = 0u;
+    }
+
+    /* Populate directory + 25 LUT entries out of order and verify dirs sort ahead of files */
     g_crazy_lut.catalog.count = 0u;
     CHECK(s9_lut_catalog_add(&g_crazy_lut.catalog, "zeta.cube", "Zeta", 0u, 33u, 0u) == S9_OK,
           "Add zeta");
+    CHECK(s9_lut_catalog_add(&g_crazy_lut.catalog, "Fuji", "Fuji", 0u, 0u, S9_LUT_FLAG_DIR) == S9_OK,
+          "Add Fuji subdir");
     CHECK(s9_lut_catalog_add(&g_crazy_lut.catalog, "Alpha.cub", "Alpha", 0u, 33u, 0u) == S9_OK,
           "Add Alpha");
     for (uint32_t i = 2u; i < 25u; ++i) {
@@ -2155,39 +2248,92 @@ static void test_crazy_lut_manager_and_browser(void) {
               "Add Film entry");
     }
     s9_lut_catalog_sort(&g_crazy_lut.catalog);
-    CHECK(strcmp(g_crazy_lut.catalog.entries[0].rel_path, "Alpha.cub") == 0 &&
-          strcmp(g_crazy_lut.catalog.entries[24].rel_path, "zeta.cube") == 0,
-          "Catalog Shell-sort ordered filenames case-insensitively");
+    CHECK((g_crazy_lut.catalog.entries[0].flags & S9_LUT_FLAG_DIR) != 0u &&
+          strcmp(g_crazy_lut.catalog.entries[0].rel_path, "Fuji") == 0 &&
+          strcmp(g_crazy_lut.catalog.entries[1].rel_path, "Alpha.cub") == 0 &&
+          strcmp(g_crazy_lut.catalog.entries[25].rel_path, "zeta.cube") == 0,
+          "Catalog Shell-sort orders directories first, then filenames case-insensitively");
 
-    /* Left-Rail Tab Focus + Tab 1 (Clean Single-LUT 1024 Browser) + OSD render */
+    /* Independent Left Floating Sidebar + Multi-Level Directory + Live Preview + Native LUT Handoff */
     s9_hdr_menu_state_t mst;
     s9_hdr_menu_init(&mst);
+    /* Verify strict decoupling: DEL+Q opens pure HDR menu; LUT key inside HDR menu does nothing */
     CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_MENU) && mst.menu_open &&
-          mst.active_tab == (uint8_t)S9_MENU_TAB_HDR && !mst.tab_focus,
-          "DEL+Q (S9_KEY_MENU) always opens Tab 0 (HDR)");
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_LEFT) && mst.tab_focus,
-          "LEFT moves cursor to Left Vertical Tab Rail");
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_DOWN) && mst.active_tab == (uint8_t)S9_MENU_TAB_LUT &&
-          mst.tab_focus && mst.lut_cursor == 1u,
-          "DOWN on Left Rail switches live to Tab 1 (LUT) on first entry");
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && !mst.tab_focus,
-          "RIGHT enters Tab 1 right-hand LUT list");
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && mst.lut_cursor == 11u,
-          "RIGHT jumps +10 rows in LUT browser");
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_DIAL_L) && mst.lut_cursor == 1u,
-          "DIAL_L jumps -10 rows in LUT browser");
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_DOWN) && mst.lut_cursor == 2u,
-          "DOWN advances +1 row");
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_OK) && mst.lut_apply_requested &&
-          mst.lut_apply_ch == 0u && mst.lut_apply_idx == 1 && mst.menu_open,
-          "SET on Row 2 latches ch=0 catalog_idx=1 while keeping menu open for live preview");
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_LEFT) && mst.tab_focus,
-          "LEFT from LUT list returns focus to Left Rail");
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_UP) && mst.active_tab == (uint8_t)S9_MENU_TAB_HDR,
-          "UP on Left Rail switches back to Tab 0 (HDR)");
-    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_DOWN) && mst.active_tab == (uint8_t)S9_MENU_TAB_LUT,
-          "Switch back to Tab 1 for OSD render check");
-    mst.tab_focus = false;
+          mst.active_tab == (uint8_t)S9_MENU_TAB_HDR,
+          "DEL+Q (S9_KEY_MENU) opens pure HDR menu");
+    CHECK(!s9_hdr_menu_handle_key(&mst, S9_KEY_LUT_NATIVE) && mst.active_tab == (uint8_t)S9_MENU_TAB_HDR,
+          "LUT key inside HDR menu does NOT switch to LUT sidebar");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_BACK) && !mst.menu_open,
+          "BACK closes HDR menu");
+
+    /* Long-press LUT opens Left Floating Sidebar directly and captures pre-open snapshot */
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_OPEN_LUT) && mst.menu_open &&
+          mst.active_tab == (uint8_t)S9_MENU_TAB_LUT && mst.lut_snapshot_valid,
+          "S9_KEY_OPEN_LUT opens Left Floating LUT Sidebar and captures snapshot");
+    /* LEFT at root LUTS\ stays inside LUT sidebar (never jumps to HDR menu!) */
+    CHECK(!s9_hdr_menu_handle_key(&mst, S9_KEY_LEFT) && mst.active_tab == (uint8_t)S9_MENU_TAB_LUT,
+          "LEFT at root stays in LUT sidebar (strictly decoupled from HDR)");
+    /* Root row 0 = [★ 收藏], row 1 = [OFF], row 2 = [目录] Fuji, row 3 = Alpha.cub */
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_DOWN) && mst.lut_cursor == 1u && mst.lut_preview_requested,
+          "Row 1 ([OFF]) queues stock LUT preview");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_DOWN) && mst.lut_cursor == 2u && !mst.lut_preview_requested,
+          "Moving onto [目录] Fuji (row 2) does NOT trigger LUT preview flicker");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && mst.lut_dir_enter_requested &&
+          strcmp(mst.lut_dir_target, "Fuji") == 0,
+          "RIGHT on [目录] Fuji requests entering subdirectory");
+    mst.lut_dir_enter_requested = false;
+    /* Verify directory push/pop stack preserves cursor & scroll cleanly */
+    CHECK(s9_crazy_lut_enter_dir(&g_crazy_lut, "Fuji", mst.lut_cursor, mst.lut_scroll, NULL, NULL, 0u) &&
+          g_crazy_lut.dir_depth == 1u && strcmp(g_crazy_lut.cur_dir, "Fuji") == 0,
+          "Enter subdirectory pushes dir_depth=1 and cur_dir='Fuji'");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_LEFT) && mst.lut_dir_leave_requested,
+          "LEFT inside subdir requests returning to parent directory");
+    mst.lut_dir_leave_requested = false;
+    uint16_t popped_cur = 0u, popped_scr = 0u;
+    CHECK(s9_crazy_lut_leave_dir(&g_crazy_lut, &popped_cur, &popped_scr, NULL, NULL, 0u) &&
+          g_crazy_lut.dir_depth == 0u && g_crazy_lut.cur_dir[0] == '\0' && popped_cur == 2u,
+          "Leave subdirectory restores root cur_dir='' and saved cursor=2");
+
+    /* Step down onto Alpha.cub (row 3) -> queues live preview & toggles favorite */
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_DOWN) && mst.lut_cursor == 3u &&
+          mst.lut_preview_requested && mst.lut_apply_idx == 1,
+          "DOWN onto Alpha.cub (row 3) queues debounced real-time preview for catalog_idx=1");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_FAV_TOGGLE) && mst.lut_fav_save_requested &&
+          mst.lut_status == 4u && s9_crazy_lut_is_fav(&g_crazy_lut, "Alpha.cub"),
+          "Long-press SET / Q adds Alpha.cub to Favorites and requests FAVORITE.TXT save");
+    mst.lut_fav_save_requested = false;
+
+    /* Render Large-Font Left Floating Sidebar on 960x640: right 54% full-height Live View is 100% transparent! */
+    uint32_t *fb = (uint32_t *)calloc(960u * 640u, sizeof(uint32_t));
+    CHECK(fb != NULL, "Allocated 960x640 OSD framebuffer");
+    s9_hdr_osd_render(fb, 960u, 640u, &mst);
+    CHECK(fb[320u * 960u + 700u] == 0x00000000u,
+          "Right 54% full-height Live Viewfinder is 100% transparent (alpha=0)");
+    CHECK(fb[20u * 960u + 140u] == S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF),
+          "Left floating sidebar top amber accent stripe rendered at y=20");
+    free(fb);
+
+    /* Enter virtual [★ 收藏] view at row 0 -> preview & leave cleanly */
+    mst.lut_cursor = 0u;
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_RIGHT) && g_crazy_lut.in_fav_view == 1u &&
+          mst.lut_preview_requested && mst.lut_apply_idx == -2 &&
+          strcmp(mst.lut_apply_rel_path, "Alpha.cub") == 0,
+          "RIGHT on row 0 ([★ 收藏]) enters virtual Favorites view and previews Alpha.cub");
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_LUT_NATIVE) && mst.lut_commit_requested &&
+          mst.lut_open_native_requested && !mst.menu_open && !mst.lut_snapshot_valid &&
+          mst.lut_apply_idx == -2 && strcmp(mst.lut_apply_rel_path, "Alpha.cub") == 0,
+          "Short-press LUT inside Favorites commits favorite and hands off to native Panasonic LUT UI");
+    g_crazy_lut.in_fav_view = 0u;
+
+    /* SET also commits highlighted LUT and closes sidebar back to shooting */
+    s9_hdr_menu_init(&mst);
+    CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_OPEN_LUT) &&
+          s9_hdr_menu_handle_key(&mst, S9_KEY_DOWN) &&
+          s9_hdr_menu_handle_key(&mst, S9_KEY_DOWN) &&
+          s9_hdr_menu_handle_key(&mst, S9_KEY_DOWN) &&
+          s9_hdr_menu_handle_key(&mst, S9_KEY_OK) && mst.lut_commit_requested &&
+          !mst.lut_open_native_requested && !mst.menu_open && mst.lut_apply_idx == 1,
+          "SET on LUT file (row 3) commits choice and closes sidebar without native LUT handoff");
 
     /* Security hardening: path-traversal / dotfile / colon rejection & NaN/Inf float safety */
     CHECK(s9_lut_catalog_add(&g_crazy_lut.catalog, "..\\S9HDR.DAT", NULL, 0u, 33u, 0u) == S9_ERR_INVALID_ARG,
@@ -2220,24 +2366,35 @@ static void test_crazy_lut_manager_and_browser(void) {
               "NaN input to tetrahedral LUT evaluator clamps safely to [0,1]");
     }
 
-    uint32_t *fb = (uint32_t *)calloc(960u * 720u, sizeof(uint32_t));
-    CHECK(fb != NULL, "Allocated 960x720 OSD framebuffer");
-    s9_hdr_osd_render(fb, 960u, 720u, &mst);
-    /* Verify amber top bar and Tab 1 active red pill were drawn */
-    CHECK(fb[120u * 960u + 140u] == S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF),
-          "Tab 1 OSD top accent bar rendered");
-    CHECK(fb[(120u + 18u + 54u + 2u) * 960u + (76u + 10u)] == S9_OSD_RGBA(0xD4, 0x20, 0x2C, 0xFF),
-          "Tab 1 left-rail LUT pill highlighted in LUMIX red");
-    free(fb);
-
-    /* Direct physical LUT button long-press (S9_KEY_OPEN_LUT) opens Tab 1 immediately */
+    /* Long-press LUT (S9_KEY_OPEN_LUT) + BACK cancels preview and requests snapshot restore */
     s9_hdr_menu_init(&mst);
     CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_OPEN_LUT) && mst.menu_open &&
-          mst.active_tab == (uint8_t)S9_MENU_TAB_LUT && !mst.tab_focus && mst.lut_cursor == 1u,
-          "S9_KEY_OPEN_LUT opens directly onto Tab 1 (LUT) first entry");
+          mst.active_tab == (uint8_t)S9_MENU_TAB_LUT && mst.lut_snapshot_valid,
+          "S9_KEY_OPEN_LUT opens bottom bar and snapshots pre-open LUT");
     CHECK(s9_hdr_menu_handle_key(&mst, S9_KEY_BACK) && !mst.menu_open &&
-          mst.active_tab == (uint8_t)S9_MENU_TAB_HDR,
-          "BACK closes menu and resets active_tab to HDR");
+          mst.lut_cancel_requested && mst.active_tab == (uint8_t)S9_MENU_TAB_HDR,
+          "BACK closes bottom bar and triggers cancel-restore to pre-open LUT");
+
+    /* Backup-sync guard must sanitize caller-supplied stack/temp LUT table copies before 0x11C8C4950 writes backup */
+    {
+        uint8_t *fake_tbl = (uint8_t *)calloc(1u, 3u * (size_t)S9_FW0210_UI_LUT_ROW_STRIDE + 64u);
+        CHECK(fake_tbl != NULL, "alloc fake_tbl");
+        if (fake_tbl) {
+            uint16_t *row1_name = (uint16_t *)(fake_tbl + S9_FW0210_LUT_BACKUP_NAME_OFF +
+                                               1u * (size_t)S9_FW0210_UI_LUT_ROW_STRIDE);
+            row1_name[0] = 'B'; row1_name[1] = 'l'; row1_name[2] = 'o'; row1_name[3] = 'o'; row1_name[4] = 'm'; row1_name[5] = 0u;
+            memset(g_crazy_lut.saved_name_utf16, 0, sizeof(g_crazy_lut.saved_name_utf16));
+            g_crazy_lut.saved_name_utf16[0] = 'S'; g_crazy_lut.saved_name_utf16[1] = 't';
+            g_crazy_lut.saved_name_utf16[2] = 'k'; g_crazy_lut.saved_name_utf16[3] = 0u;
+            g_crazy_lut.name_override_ui_row = 1u;
+            g_crazy_lut.name_override_active = 1u;
+            s9_crazy_lut_sync_pre_c(fake_tbl);
+            CHECK(row1_name[0] == 'S' && row1_name[1] == 't' && row1_name[2] == 'k' && row1_name[3] == 0u,
+                  "s9_crazy_lut_sync_pre_c sanitizes caller's temp LUT table buffer before backup copy");
+            g_crazy_lut.name_override_active = 0u;
+            free(fake_tbl);
+        }
+    }
 
     /* Clean up global manager state so subsequent tests start fresh */
     s9_crazy_lut_reset_runtime(&g_crazy_lut);

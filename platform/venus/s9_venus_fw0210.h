@@ -182,6 +182,8 @@ extern "C" {
 #define S9_FW0210_LUT_RELOAD_ADDR      0x11C9B1AD0ULL
 #define S9_FW0210_LUT_RELOAD_ORIG_INSN 0xF81F0FFEU    /* str x30, [sp, #-0x10]! */
 #define S9_FW0210_LUT_RELOAD_GUARD     0x97FC4B97U    /* +4: bl 0x11c8c4930 */
+#define S9_FW0210_LUT_BACKUP_ADDR      0x1107AD380ULL /* Guaranteed-clean stock LUT library backup (0x9BAC B) */
+#define S9_FW0210_LUT_BACKUP_NAME_OFF  0x0000000CULL  /* 0x133B4 - 0x133A8: UTF-16LE name offset within backup row */
 
 /* Verified FW 0210 In-Place Real-Time LUT & Dual-LUT ISP Hot-Reload API (0-EEPROM, 0-NAND!)
  * Disassembled from 0x11C8DEA60 (called with w0=1 at 0x11C8E27B4 & 0x11C8E27D8 on LUT overwrite):
@@ -195,7 +197,8 @@ extern "C" {
 #define S9_FW0210_LUT_APPLY_INSN63     0x71008C1FU    /* +0x0FC: cmp w0, #0x23 (REAL TIME LUT) */
 #define S9_FW0210_LUT_APPLY_INSN95     0x17FFFF05U    /* +0x17C: b   0x11c8de7f0 (send 0xF0040026) */
 
-#define S9_FW0210_CRAZY_LUT_BYTES      0x00080000U    /* 512 KiB permanent RAM: 2x lut_obj_t + 1024 catalog */
+#define S9_FW0210_CRAZY_LUT_BYTES      0x000A0000U    /* 640 KiB permanent RAM: 2x lut_obj_t + 1024 catalog + 64 favs */
+#define S9_FW0210_EXT_FONT_BYTES       0x00180000U    /* 1.5 MiB permanent RAM: optional A:\S9FONT.BIN (20,992 24x24 CJK) */
 
 #define S9_FW0210_DCF_SEM_PTR_ADDR     0x11E0EAF20ULL /* uint32_t g_smc_dcf_sem_id */
 #define S9_FW0210_RTOS_WAI_SEM_ADDR    0x11ECF614CULL

@@ -1067,10 +1067,14 @@ static void uhdr_format_primary_xmp(char *dst, size_t cap,
         "<xmp:Rating>0</xmp:Rating>"
         "<Container:Directory><rdf:Seq>"
         "<rdf:li rdf:parseType=\"Resource\">"
-        "<Container:Item Item:Semantic=\"Primary\" Item:Mime=\"image/jpeg\" Item:Padding=\"");
-    p = uhdr_append_u32(dst, body_cap, p, primary_pad);
+        "<Container:Item Item:Semantic=\"Primary\" Item:Mime=\"image/jpeg\"");
+    if (primary_pad > 0u) {
+        p = uhdr_append_str(dst, body_cap, p, " Item:Padding=\"");
+        p = uhdr_append_u32(dst, body_cap, p, primary_pad);
+        p = uhdr_append_str(dst, body_cap, p, "\"");
+    }
     p = uhdr_append_str(dst, body_cap, p,
-        "\"/></rdf:li>"
+        "/></rdf:li>"
         "<rdf:li rdf:parseType=\"Resource\">"
         "<Container:Item Item:Semantic=\"GainMap\" Item:Mime=\"image/jpeg\" Item:Length=\"");
     p = uhdr_append_u32(dst, body_cap, p, gm_len);
@@ -1082,7 +1086,9 @@ static void uhdr_format_primary_xmp(char *dst, size_t cap,
     (void)uhdr_append_str(dst, cap, p, k_xpacket_end);
 }
 
-static size_t uhdr_format_gainmap_xmp(char *dst, size_t cap, uint32_t headroom_milli) {
+static size_t uhdr_format_gainmap_xmp(char *dst, size_t cap,
+                                      uint32_t headroom_milli,
+                                      uint32_t oplus_scale_milli) {
     size_t p = 0u;
     p = uhdr_append_str(dst, cap, p,
         "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Adobe XMP Core 5.1.2\">"
@@ -1103,7 +1109,11 @@ static size_t uhdr_format_gainmap_xmp(char *dst, size_t cap, uint32_t headroom_m
     p = uhdr_append_milli(dst, cap, p, headroom_milli);
     p = uhdr_append_str(dst, cap, p,
         "\""
-        " hdrgm:BaseRenditionIsHDR=\"False\"/>"
+        " hdrgm:BaseRenditionIsHDR=\"False\""
+        " hdrgm:OplusScale=\"");
+    p = uhdr_append_milli(dst, cap, p, oplus_scale_milli);
+    p = uhdr_append_str(dst, cap, p,
+        "\"/>"
         "</rdf:RDF></x:xmpmeta>");
     return p;
 }
@@ -4343,21 +4353,29 @@ typedef struct uhdr_gm_state {
     uint32_t          gm_pw;
     float             inv_headroom_255;
     float             dark_gain;
+    float             knee_lin;   /* diffuse-white highlight knee in linear radiance */
+    float             boost_scale;/* maps recovered -EV highlight excess up to HDR peak */
+    float             spec_bonus; /* smooth clipped-specular peak extension */
+    uint32_t          ref_lo;     /* 0 EV luma gate start */
+    uint32_t          sdr_lo;     /* fused SDR luma gate start */
     int               dark_k;     /* 1 or 2 (underexposed -EV frame) */
     bool              from_scratch;
     float             srgb_lin[256];
+    float             base_gain_ev[256]; /* smooth ProXDR-style lit-surface lift LUT (log2 gain) */
 } uhdr_gm_state_t;
 
 static S9_JPEG_NOINLINE void jpeg_enc_write_gray_headers(jpeg_stream_enc_t *e,
                                                          uint32_t width, uint32_t height,
-                                                         uint32_t headroom_milli) {
+                                                         uint32_t headroom_milli,
+                                                         uint32_t oplus_scale_milli) {
     /* SOI */
     enc_put_byte(e, 0xFFu);
     enc_put_byte(e, 0xD8u);
 
-    /* Secondary APP1 XMP (hdrgm metadata) */
-    char xmp_body[512];
-    size_t xlen = uhdr_format_gainmap_xmp(xmp_body, sizeof(xmp_body), headroom_milli);
+    /* Secondary APP1 XMP (hdrgm + OPPO ProXDR OplusScale metadata) */
+    char xmp_body[544];
+    size_t xlen = uhdr_format_gainmap_xmp(xmp_body, sizeof(xmp_body),
+                                          headroom_milli, oplus_scale_milli);
     uint8_t app1_hdr[4] = {0xFFu, 0xE1u, 0u, 0u};
     uhdr_wr_be16(app1_hdr + 2u, (uint16_t)(2u + UHDR_XMP_NS_LEN + xlen));
     enc_put_raw(e, app1_hdr, 4u);
@@ -4452,14 +4470,40 @@ static uhdr_gm_state_t *uhdr_gm_create(uint32_t primary_w, uint32_t primary_h,
 
     if (dark_ev < 0.75) dark_ev = 0.75;
     else if (dark_ev > 3.5) dark_ev = 3.5;
-    double h_ev = (headroom_override >= 0.5f) ? (double)headroom_override : dark_ev;
+
+    /*
+     * Filmic highlight-safe HDR headroom + smooth lit-surface lift:
+     *   - Standard (headroom_override == 0): 2.2 .. 2.4 EV (~4.6x .. 5.3x) clean textured HDR
+     *   - Strong   (headroom_override >= 3.0): 2.65 EV (~6.3x, OPPO ProXDR sweet spot)
+     * Soft asymptotic shoulder prevents GM=255 flat highlight clipping on iPhone XDR OLEDs.
+     */
+    bool strong_mode = (headroom_override >= 3.0f);
+    double h_ev;
+    if (headroom_override >= 0.5f) {
+        h_ev = (headroom_override >= 3.0f) ? 2.65 : (double)headroom_override;
+        if (h_ev > 2.8) h_ev = 2.8;
+    } else {
+        h_ev = dark_ev + 0.35;
+        if (h_ev < 2.2) h_ev = 2.2;
+        if (h_ev > 2.4) h_ev = 2.4;
+    }
     if (h_ev < 1.0) h_ev = 1.0;
-    else if (h_ev > 3.5) h_ev = 3.5;
+    else if (h_ev > 3.0) h_ev = 3.0;
     uint32_t h_milli = (uint32_t)(h_ev * 1000.0 + 0.5);
     gm->inv_headroom_255 = 255.0f / ((float)h_milli * 0.001f);
     gm->dark_gain        = (float)uhdr_exp2_val(dark_ev);
 
-    /* Exact IEC 61966-2-1 sRGB EOTF LUT */
+    double max_hdr_lin = uhdr_exp2_val(h_ev) * (strong_mode ? 0.78 : 0.70);
+    gm->knee_lin    = strong_mode ? 0.34f : 0.44f;
+    float denom     = gm->dark_gain - gm->knee_lin;
+    if (denom < 0.35f) denom = 0.35f;
+    gm->boost_scale = (float)((max_hdr_lin - 0.60) / (double)denom);
+    if (gm->boost_scale < 0.85f) gm->boost_scale = 0.85f;
+    gm->spec_bonus  = (float)(uhdr_exp2_val(h_ev) * (strong_mode ? 0.12 : 0.08));
+    gm->ref_lo      = strong_mode ? 136u : 150u;
+    gm->sdr_lo      = strong_mode ? 104u : 118u;
+
+    /* Exact IEC 61966-2-1 sRGB EOTF LUT + smooth ProXDR perceptual lit-surface lift LUT */
     for (int v = 0; v < 256; ++v) {
         double s = (double)v / 255.0;
         if (s <= 0.04045) {
@@ -4467,6 +4511,24 @@ static uhdr_gm_state_t *uhdr_gm_create(uint32_t primary_w, uint32_t primary_h,
         } else {
             gm->srgb_lin[v] = (float)uhdr_exp2_val(2.4 * uhdr_log2_pos((s + 0.055) / 1.055));
         }
+
+        float ev = 0.0f;
+        if (v > 24) {
+            float u  = (float)(v - 24) * (1.0f / 231.0f);
+            float u2 = u * u;
+            float u3 = u2 * u;
+            float mid = (strong_mode ? 0.30f : 0.18f) * (u * (0.40f + 0.60f * u));
+            float hi  = 0.0f;
+            if (v > 108) {
+                float w  = (float)(v - 108) * (1.0f / 147.0f);
+                float ws = w * w * (3.0f - 2.0f * w);
+                hi = (strong_mode ? 1.24f : 0.86f) * ws;
+            }
+            ev = mid + hi + (strong_mode ? 0.08f : 0.05f) * u3;
+            float cap_ev = (float)h_ev * (strong_mode ? 0.66f : 0.58f);
+            if (ev > cap_ev) ev = cap_ev;
+        }
+        gm->base_gain_ev[v] = ev;
     }
 
     gm->sink.buf      = out_mem;
@@ -4479,7 +4541,8 @@ static uhdr_gm_state_t *uhdr_gm_create(uint32_t primary_w, uint32_t primary_h,
 
     gm->enc.io = &gm->mem_io;
     jpeg_enc_init_tables(&gm->enc, 84u);
-    jpeg_enc_write_gray_headers(&gm->enc, gm_w, gm_h, h_milli);
+    uint32_t oplus_scale_milli = (uint32_t)(uhdr_exp2_val((double)h_milli * 0.001) * 1000.0 + 0.5);
+    jpeg_enc_write_gray_headers(&gm->enc, gm_w, gm_h, h_milli, oplus_scale_milli);
     return gm;
 }
 
@@ -4502,19 +4565,16 @@ static inline void uhdr_gm_sample_mcu(uhdr_gm_state_t *gm,
                                       int32_t deghost_thr,
                                       const uint8_t (*exp_luma)[64]) {
     uint8_t *dst_row = gm->strip + (mr & 7u) * gm->gm_pw;
-    if (motion_sum >= 1020u) {
-        dst_row[mc * 2u]      = 0u;
-        dst_row[mc * 2u + 1u] = 0u;
-        return;
-    }
 
     int dk = gm->dark_k;
     int32_t dx0 = dxs[0], dxd = dxs[dk];
-    float base_mscale = (motion_sum == 0u) ? 1.0f : (1.0f - (float)motion_sum * (1.0f / 1020.0f));
+    float base_mscale = (motion_sum == 0u) ? 1.0f
+                      : ((motion_sum >= 1020u) ? 0.0f : (1.0f - (float)motion_sum * (1.0f / 1020.0f)));
 
     for (uint32_t sub_b = 0u; sub_b < 2u; ++sub_b) {
         uint32_t bx = sub_b * 8u;
         uint32_t sum_sdr = 0u, sum_ref = 0u, sum_dk = 0u;
+        uint32_t max_ref = 0u, max_dk  = 0u, max_sdr = 0u;
         for (uint32_t r = 1u; r < 8u; r += 2u) {
             const uint8_t *oy = out_y + r * 16u + bx;
             const uint8_t *y0 = strip_y(&s_arr[0],  r);
@@ -4524,53 +4584,92 @@ static inline void uhdr_gm_sample_mcu(uhdr_gm_state_t *gm,
                 int32_t sxd = (int32_t)(x_base + bx + c) + dxd;
                 if (sx0 < 0) sx0 = 0; else if (sx0 >= (int32_t)w) sx0 = (int32_t)w - 1;
                 if (sxd < 0) sxd = 0; else if (sxd >= (int32_t)w) sxd = (int32_t)w - 1;
-                sum_sdr += oy[c];
-                sum_ref += y0[sx0];
-                sum_dk  += yd[sxd];
+                uint32_t vs = oy[c];
+                uint32_t vr = y0[sx0];
+                uint32_t vd = yd[sxd];
+                sum_sdr += vs;
+                sum_ref += vr;
+                sum_dk  += vd;
+                if (vs > max_sdr) max_sdr = vs;
+                if (vr > max_ref) max_ref = vr;
+                if (vd > max_dk)  max_dk  = vd;
             }
         }
-        uint32_t y_sdr = (sum_sdr + 8u) >> 4;
-        uint32_t y_ref = (sum_ref + 8u) >> 4;
-        uint32_t y_dk  = (sum_dk  + 8u) >> 4;
+        uint32_t avg_sdr = (sum_sdr + 8u) >> 4;
+        uint32_t avg_ref = (sum_ref + 8u) >> 4;
+        uint32_t avg_dk  = (sum_dk  + 8u) >> 4;
 
-        float l_sdr = gm->srgb_lin[y_sdr];
-        float l_dk  = gm->srgb_lin[y_dk] * gm->dark_gain;
+        /* Blend mean + peak so crisp speculars, lamps, and sun glints stay punchy without haloing */
+        uint32_t y_sdr     = (avg_sdr + max_sdr + 1u) >> 1;
+        uint32_t y_ref_eff = (avg_ref + max_ref + 1u) >> 1;
+        uint32_t y_dk_eff  = (avg_dk  + max_dk  + 1u) >> 1;
+
+        float l_sdr = gm->srgb_lin[avg_sdr];
+        float l_dk  = gm->srgb_lin[y_dk_eff] * gm->dark_gain;
 
         float mscale = base_mscale;
-        if (deghost_thr < 500 && exp_luma && y_ref >= 18u && y_ref <= 236u) {
-            uint8_t ey = exp_luma[dk - 1][y_ref >> 2];
+        if (deghost_thr < 500 && exp_luma && avg_ref >= 18u && avg_ref <= 236u) {
+            uint8_t ey = exp_luma[dk - 1][avg_ref >> 2];
             if (ey >= 18u && ey <= 236u) {
-                int32_t dl = (int32_t)y_dk - (int32_t)ey;
+                int32_t dl = (int32_t)avg_dk - (int32_t)ey;
                 if (dl < 0) dl = -dl;
                 if (dl > deghost_thr + 14) mscale = 0.0f;
             }
         }
 
         /*
-         * Strict super-white highlight gate: only boost genuine light sources / speculars
-         * whose -EV recovered linear radiance `l_dk` exceeds SDR diffuse white (~0.85..1.0).
-         * Keeps shadows, midtones, and normal bright walls at GM = 0 so HDR displays / OLED ABL
-         * do not dim the rest of the scene and preserves monotonic highlight ordering.
+         * Two-stage ProXDR + Physical -EV Gain Map:
+         *   1) Base perceptual lift (base_gain_ev[y_sdr_lift]): ghost-free (depends only on
+         *      already-deghosted fused SDR), anchors deep blacks at 0 EV while smoothly lifting
+         *      lit surfaces & skies into the +0.7..+1.7 EV sweet spot that survives Xiaohongshu's
+         *      +2.0 EV feed headroom cap.
+         *   2) Real physical -EV highlight expansion: adds true recovered radiance on lamps,
+         *      windows, and speculars up to full 2.8..3.0 EV headroom (gated by motion mask).
          */
+        uint32_t y_lift = (3u * avg_sdr + max_sdr + 2u) >> 2;
+        float log2_g = gm->base_gain_ev[y_lift];
+
         float t = 0.0f;
-        if (y_ref > 196u && y_sdr > 156u && l_dk > 0.85f && mscale > 0.0f) {
-            float ur = (y_ref >= 248u) ? 1.0f : ((float)(y_ref - 196u) * (1.0f / 52.0f));
-            float us = (y_sdr >= 224u) ? 1.0f : ((float)(y_sdr - 156u) * (1.0f / 68.0f));
+        uint32_t rlo = gm->ref_lo;
+        uint32_t slo = gm->sdr_lo;
+        if (y_ref_eff > rlo && y_sdr > slo && l_dk > gm->knee_lin && mscale > 0.0f) {
+            float ur = (y_ref_eff >= 244u) ? 1.0f : ((float)(y_ref_eff - rlo) / (float)(244u - rlo));
+            float us = (y_sdr >= 216u)     ? 1.0f : ((float)(y_sdr - slo)     / (float)(216u - slo));
             float tr = ur * ur * (3.0f - 2.0f * ur);
             float ts = us * us * (3.0f - 2.0f * us);
             t = tr * ts * mscale;
         }
 
-        uint8_t gm_u8 = 0u;
         if (t > 0.0f) {
-            float l_hdr = l_sdr + t * (l_dk - 0.85f);
+            float excess = l_dk - gm->knee_lin;
+            float spec = 0.0f;
+            if (y_dk_eff > 215u) {
+                float u = (float)(y_dk_eff - 215u) * (1.0f / 40.0f);
+                spec = u * u * gm->spec_bonus;
+            }
+            float l_hdr = l_sdr + t * (gm->boost_scale * excess + spec);
             if (l_hdr > l_sdr + 1e-4f) {
                 double ratio = ((double)l_hdr + 0.015625) / ((double)l_sdr + 0.015625);
-                float log2_g = (float)uhdr_log2_pos(ratio);
-                int32_t q = (int32_t)(log2_g * gm->inv_headroom_255 + 0.5f);
-                if (q > 255) q = 255;
-                if (q > 0) gm_u8 = (uint8_t)q;
+                float phys_ev = (float)uhdr_log2_pos(ratio);
+                if (phys_ev > log2_g) {
+                    log2_g = phys_ev;
+                } else if (phys_ev > 0.0f) {
+                    log2_g += 0.18f * phys_ev;
+                }
             }
+        }
+
+        uint8_t gm_u8 = 0u;
+        if (log2_g > 0.001f) {
+            /* Filmic asymptotic shoulder above 75% headroom so bright clouds/lamps retain texture */
+            float qf = log2_g * gm->inv_headroom_255;
+            if (qf > 190.0f) {
+                float ex = qf - 190.0f;
+                qf = 190.0f + (64.0f * ex) / (ex + 64.0f);
+            }
+            int32_t q = (int32_t)(qf + 0.5f);
+            if (q > 254) q = 254;
+            if (q > 0) gm_u8 = (uint8_t)q;
         }
         dst_row[mc * 2u + sub_b] = gm_u8;
     }
@@ -4645,8 +4744,21 @@ static S9_JPEG_NOINLINE void fuse_and_encode_strip_row(uint8_t *const slot_buf[3
             enc_block_8x8(enc, strip_cr(s_arr, 0) + (x_base >> 1), pw >> 1, 2, 1);
             if (gm) {
                 uint8_t *dst_row = gm->strip + ((uint32_t)mr & 7u) * gm->gm_pw;
-                dst_row[mc * 2u]      = 0u;
-                dst_row[mc * 2u + 1u] = 0u;
+                for (uint32_t sub_b = 0u; sub_b < 2u; ++sub_b) {
+                    uint32_t bx = sub_b * 8u, sum_s = 0u, max_s = 0u;
+                    for (uint32_t r = 1u; r < 8u; r += 2u) {
+                        const uint8_t *yr = strip_y(s_arr, r) + x_base + bx;
+                        for (uint32_t c = 1u; c < 8u; c += 2u) {
+                            uint32_t vs = yr[c];
+                            sum_s += vs;
+                            if (vs > max_s) max_s = vs;
+                        }
+                    }
+                    uint32_t y_lift = (3u * ((sum_s + 8u) >> 4) + max_s + 2u) >> 2;
+                    int32_t q = (int32_t)(gm->base_gain_ev[y_lift] * gm->inv_headroom_255 + 0.5f);
+                    if (q > 255) q = 255;
+                    dst_row[mc * 2u + sub_b] = (q > 0) ? (uint8_t)q : 0u;
+                }
             }
             continue;
         }
@@ -5020,31 +5132,46 @@ static int uhdr_emit_primary_xmp(s9_io_t *out_jpg,
     return rc;
 }
 
+static int uhdr_emit_mpf_and_iso(s9_io_t *out_jpg,
+                                 uint32_t *io_out_pos,
+                                 uhdr_hdr_locs_t *locs) {
+    uint8_t mpf_app2[112];
+    uint32_t mpf_len = uhdr_build_mpf_app2(mpf_app2, 2u, 0x00030000u, 0x00000000u, 0x00000000u);
+    locs->mpf_preserved = true;
+    locs->mpf_le        = true;
+    locs->mpf_tiff_off  = *io_out_pos + 8u;
+    locs->e0_sz_off     = *io_out_pos + 62u;
+    locs->e1_sz_off     = *io_out_pos + 78u;
+    locs->e1_off_off    = *io_out_pos + 82u;
+    if (out_jpg->write(out_jpg->ctx, mpf_app2, mpf_len) != mpf_len) return S9_ERR_IO;
+    *io_out_pos += mpf_len;
+
+    uint8_t iso_app2[36];
+    uhdr_build_iso21496_primary_app2(iso_app2);
+    if (out_jpg->write(out_jpg->ctx, iso_app2, 36u) != 36u) return S9_ERR_IO;
+    *io_out_pos += 36u;
+    return S9_OK;
+}
+
 static S9_JPEG_NOINLINE int uhdr_write_primary_prefix(s9_io_t *in0,
                                                       const s9_jpeg_exif_t *ex0,
                                                       const uint8_t *fused_thumb_jpg,
                                                       size_t fused_thumb_len,
-                                                      bool has_mpf2,
                                                       s9_io_t *out_jpg,
                                                       const s9_alloc_t *al,
                                                       uint32_t *out_thumb_bytes,
                                                       uhdr_hdr_locs_t *locs) {
     memset(locs, 0, sizeof(*locs));
-    uint32_t attr0 = 0x00030000u; /* Baseline MP Primary Image */
-    uint32_t attr1 = 0x00010002u; /* Large Thumbnail (Full HD) */
     uint32_t out_pos = 0u;
     int rc = S9_OK;
     /*
-     * Hardware-verified (DC-S9 FW 0210, single-variable test on P1023251.JPG):
-     * Changing APP2 MPF NumberOfImages from 2 -> 3 ALONE (with identical file size,
-     * 512B-aligned MPF2, and NO primary APP2 ISO 21496-1) deadlocks the in-camera
-     * Lumix Lab Wi-Fi/PTP preview daemon in RAM until the file is deleted AND the
-     * battery is pulled. Therefore, when the anchor carries a native Panasonic 2-entry
-     * APP2 MPF (has_mpf2), preserve it verbatim (updating only E0/E1 sizes & offset),
-     * omit primary APP2 ISO 21496-1, emit GContainer XMP in-place, and keep the full
-     * Gain Map JPEG (with APP1 hdrgm XMP + APP2 ISO 21496-1) at EOF.
+     * Hardware-verified (DC-S9 FW 0210 + Lumix Lab + iOS/Android/Xiaohongshu, P1023399.JPG):
+     *   - 3-entry APP2 MPF (NumberOfImages=3) deadlocks Lumix Lab's Wi-Fi preview daemon.
+     *   - 2-entry APP2 MPF (Entry0=Primary 0x00030000, Entry1=GainMap 0x00000000, omitting
+     *     the redundant 1440x1080 MPF2 preview) + Primary APP2 ISO/IEC 21496-1 works cleanly
+     *     in DC-S9 playback & Lumix Lab while enabling full native HDR excitation on iPhone,
+     *     macOS, Android, Chrome, and Xiaohongshu!
      */
-    const bool keep_native_mpf = (has_mpf2 && ex0->has_mpf);
     bool xmp_emitted = false;
 
     uint8_t soi[2] = {0xFFu, 0xD8u};
@@ -5058,14 +5185,6 @@ static S9_JPEG_NOINLINE int uhdr_write_primary_prefix(s9_io_t *in0,
             in0->read(in0->ctx, hdr_buf, ex0->prefix_end_off) != ex0->prefix_end_off) {
             rc = S9_ERR_IO;
         } else {
-            if (ex0->has_mpf && ex0->mpf_entry0_size_off >= 4u &&
-                ex0->mpf_entry0_size_off <= ex0->prefix_end_off) {
-                attr0 = rd_tiff32(hdr_buf + ex0->mpf_entry0_size_off - 4u, ex0->mpf_little_endian);
-            }
-            if (ex0->has_mpf && ex0->mpf_entry1_size_off >= 4u &&
-                ex0->mpf_entry1_size_off <= ex0->prefix_end_off) {
-                attr1 = rd_tiff32(hdr_buf + ex0->mpf_entry1_size_off - 4u, ex0->mpf_little_endian);
-            }
             if (fused_thumb_jpg && fused_thumb_len > 0u &&
                 ex0->ifd1_thumb_off + fused_thumb_len <= ex0->prefix_end_off &&
                 ex0->ifd1_len_field_off + 4u <= ex0->prefix_end_off) {
@@ -5084,49 +5203,31 @@ static S9_JPEG_NOINLINE int uhdr_write_primary_prefix(s9_io_t *in0,
                 if (sl < 2u || pos + 2u + (uint32_t)sl > ex0->prefix_end_off) break;
                 uint32_t total = 2u + (uint32_t)sl;
                 bool skip = false;
-                bool is_mpf = false;
                 if (marker == 0xE1u && sl >= 31u &&
                     memcmp(hdr_buf + pos + 4u, "http://ns.adobe.com/xap/1.0/", 29u) == 0) {
                     uhdr_extract_xmp_about(hdr_buf + pos + 33u, total - 33u, locs->xmp_about);
-                    if (keep_native_mpf && !xmp_emitted) {
+                    if (!xmp_emitted) {
                         rc = uhdr_emit_primary_xmp(out_jpg, al, &out_pos, locs);
                         xmp_emitted = true;
                     }
                     skip = true;
                 } else if (marker == 0xE2u && sl >= 6u &&
                            memcmp(hdr_buf + pos + 4u, "MPF\0", 4u) == 0) {
-                    if (keep_native_mpf && !locs->mpf_preserved &&
-                        ex0->mpf_tiff_off >= pos && ex0->mpf_tiff_off < pos + total &&
-                        ex0->mpf_entry0_size_off >= pos && ex0->mpf_entry0_size_off + 4u <= pos + total &&
-                        ex0->mpf_entry1_size_off >= pos && ex0->mpf_entry1_size_off + 4u <= pos + total &&
-                        ex0->mpf_entry1_off_off >= pos && ex0->mpf_entry1_off_off + 4u <= pos + total) {
-                        is_mpf = true;
-                    } else {
-                        skip = true;
+                    if (!locs->mpf_preserved) {
+                        if (!xmp_emitted) {
+                            rc = uhdr_emit_primary_xmp(out_jpg, al, &out_pos, locs);
+                            xmp_emitted = true;
+                        }
+                        if (rc == S9_OK) {
+                            rc = uhdr_emit_mpf_and_iso(out_jpg, &out_pos, locs);
+                        }
                     }
+                    skip = true;
                 } else if (marker == 0xE2u && sl >= 30u &&
                            memcmp(hdr_buf + pos + 4u, "urn:iso:std:iso:ts:21496:-1", 28u) == 0) {
                     skip = true;
                 }
-                if (rc == S9_OK && is_mpf) {
-                    if (!xmp_emitted) {
-                        rc = uhdr_emit_primary_xmp(out_jpg, al, &out_pos, locs);
-                        xmp_emitted = true;
-                    }
-                    if (rc == S9_OK) {
-                        locs->mpf_preserved = true;
-                        locs->mpf_le        = ex0->mpf_little_endian;
-                        locs->mpf_tiff_off  = out_pos + (ex0->mpf_tiff_off        - pos);
-                        locs->e0_sz_off     = out_pos + (ex0->mpf_entry0_size_off - pos);
-                        locs->e1_sz_off     = out_pos + (ex0->mpf_entry1_size_off - pos);
-                        locs->e1_off_off    = out_pos + (ex0->mpf_entry1_off_off  - pos);
-                        if (out_jpg->write(out_jpg->ctx, hdr_buf + pos, total) != total) {
-                            rc = S9_ERR_IO;
-                        } else {
-                            out_pos += total;
-                        }
-                    }
-                } else if (rc == S9_OK && !skip) {
+                if (rc == S9_OK && !skip) {
                     if (out_jpg->write(out_jpg->ctx, hdr_buf + pos, total) != total) {
                         rc = S9_ERR_IO;
                     } else {
@@ -5162,7 +5263,6 @@ static S9_JPEG_NOINLINE int uhdr_write_primary_prefix(s9_io_t *in0,
                 break;
             }
             bool skip = false;
-            bool is_mpf = false;
             if (marker == 0xE1u && peek_n >= 29u &&
                 memcmp(peek, "http://ns.adobe.com/xap/1.0/", 29u) == 0) {
                 uint32_t xrem = payload_len - peek_n;
@@ -5170,39 +5270,26 @@ static S9_JPEG_NOINLINE int uhdr_write_primary_prefix(s9_io_t *in0,
                 if (xtake > 0u && in0->read(in0->ctx, cbuf, xtake) == xtake) {
                     uhdr_extract_xmp_about(cbuf, xtake, locs->xmp_about);
                 }
-                if (keep_native_mpf && !xmp_emitted) {
+                if (!xmp_emitted) {
                     rc = uhdr_emit_primary_xmp(out_jpg, al, &out_pos, locs);
                     xmp_emitted = true;
                 }
                 skip = true;
             } else if (marker == 0xE2u && peek_n >= 4u &&
                        memcmp(peek, "MPF\0", 4u) == 0) {
-                if (keep_native_mpf && !locs->mpf_preserved &&
-                    ex0->mpf_tiff_off >= pos && ex0->mpf_tiff_off < pos + total &&
-                    ex0->mpf_entry0_size_off >= pos && ex0->mpf_entry0_size_off + 4u <= pos + total &&
-                    ex0->mpf_entry1_size_off >= pos && ex0->mpf_entry1_size_off + 4u <= pos + total &&
-                    ex0->mpf_entry1_off_off >= pos && ex0->mpf_entry1_off_off + 4u <= pos + total) {
-                    is_mpf = true;
-                } else {
-                    skip = true;
+                if (!locs->mpf_preserved) {
+                    if (!xmp_emitted) {
+                        rc = uhdr_emit_primary_xmp(out_jpg, al, &out_pos, locs);
+                        xmp_emitted = true;
+                    }
+                    if (rc == S9_OK) {
+                        rc = uhdr_emit_mpf_and_iso(out_jpg, &out_pos, locs);
+                    }
                 }
+                skip = true;
             } else if (marker == 0xE2u && peek_n >= 28u &&
                        memcmp(peek, "urn:iso:std:iso:ts:21496:-1", 28u) == 0) {
                 skip = true;
-            }
-            if (rc == S9_OK && is_mpf) {
-                if (!xmp_emitted) {
-                    rc = uhdr_emit_primary_xmp(out_jpg, al, &out_pos, locs);
-                    xmp_emitted = true;
-                }
-                if (rc == S9_OK) {
-                    locs->mpf_preserved = true;
-                    locs->mpf_le        = ex0->mpf_little_endian;
-                    locs->mpf_tiff_off  = out_pos + (ex0->mpf_tiff_off        - pos);
-                    locs->e0_sz_off     = out_pos + (ex0->mpf_entry0_size_off - pos);
-                    locs->e1_sz_off     = out_pos + (ex0->mpf_entry1_size_off - pos);
-                    locs->e1_off_off    = out_pos + (ex0->mpf_entry1_off_off  - pos);
-                }
             }
             if (rc == S9_OK && !skip) {
                 if (out_jpg->write(out_jpg->ctx, mh, 4u) != 4u ||
@@ -5233,26 +5320,10 @@ static S9_JPEG_NOINLINE int uhdr_write_primary_prefix(s9_io_t *in0,
         if (rc != S9_OK) return rc;
     }
 
-    /* 2) Synthesize 2-entry APP2 MPF + ISO 21496-1 only when no native Panasonic MPF2 is present */
+    /* 2) Synthesize 2-entry APP2 MPF (Primary + GainMap) + Primary APP2 ISO/IEC 21496-1 */
     if (!locs->mpf_preserved) {
-        uint8_t mpf_app2[112];
-        uint32_t mpf_len = uhdr_build_mpf_app2(mpf_app2, 2u,
-                                               attr0,
-                                               has_mpf2 ? attr1 : 0x00000000u,
-                                               0x00000000u);
-        locs->mpf_le       = true;
-        locs->mpf_tiff_off = out_pos + 8u;
-        locs->e0_sz_off    = out_pos + 62u;
-        locs->e1_sz_off    = out_pos + 78u;
-        locs->e1_off_off   = out_pos + 82u;
-        if (out_jpg->write(out_jpg->ctx, mpf_app2, mpf_len) != mpf_len) return S9_ERR_IO;
-        out_pos += mpf_len;
-
-        if (!has_mpf2) {
-            uint8_t iso_app2[36];
-            uhdr_build_iso21496_primary_app2(iso_app2);
-            if (out_jpg->write(out_jpg->ctx, iso_app2, 36u) != 36u) return S9_ERR_IO;
-        }
+        rc = uhdr_emit_mpf_and_iso(out_jpg, &out_pos, locs);
+        if (rc != S9_OK) return rc;
     }
     return S9_OK;
 }
@@ -5504,7 +5575,7 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
             rc = S9_ERR_OOM;
         } else {
             rc = uhdr_write_primary_prefix(&in_jpg[0], &ex[0], fused_thumb_jpg, fused_thumb_len,
-                                           has_mpf2, out_jpg, al, &st.thumb_bytes, &uhdr_locs);
+                                           out_jpg, al, &st.thumb_bytes, &uhdr_locs);
         }
     } else if (ex[0].prefix_end_off <= 2u) {
         uint8_t soi[2] = {0xFFu, 0xD8u};
@@ -5591,7 +5662,7 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
     uint32_t cur_end   = st.primary_bytes;
     static const uint8_t zpad[64] = {0};
 
-    if (rc == S9_OK && has_mpf2 && st.primary_bytes > 0u) {
+    if (rc == S9_OK && has_mpf2 && !gm && st.primary_bytes > 0u) {
         uint8_t ff4[4] = {0xFFu, 0xFFu, 0xFFu, 0xFFu};
         if (out_jpg->write(out_jpg->ctx, ff4, 4u) != 4u) rc = S9_ERR_IO;
         uint32_t cur_off = st.primary_bytes + 4u;
@@ -5676,19 +5747,13 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
      */
     uint32_t gm_start = 0u;
     if (rc == S9_OK && gm && st.primary_bytes > 0u) {
-        uint32_t aligned_gm = (cur_end + 63u) & ~63u;
-        uint32_t pad_n = aligned_gm - cur_end;
-        if (pad_n > 0u) {
-            if (out_jpg->write(out_jpg->ctx, zpad, pad_n) != pad_n) rc = S9_ERR_IO;
-        }
-        gm_start = aligned_gm;
-        if (rc == S9_OK) {
-            if (out_jpg->write(out_jpg->ctx, gm->sink.buf, gm->sink.len) != gm->sink.len) {
-                rc = S9_ERR_IO;
-            } else {
-                st.gainmap_bytes = (uint32_t)gm->sink.len;
-                cur_end = gm_start + st.gainmap_bytes;
-            }
+        /* Place Gain Map immediately after Primary EOI (Padding=0) for strict ISO 21496-1 / libultrahdr */
+        gm_start = cur_end;
+        if (out_jpg->write(out_jpg->ctx, gm->sink.buf, gm->sink.len) != gm->sink.len) {
+            rc = S9_ERR_IO;
+        } else {
+            st.gainmap_bytes = (uint32_t)gm->sink.len;
+            cur_end = gm_start + st.gainmap_bytes;
         }
     }
 
@@ -5713,19 +5778,11 @@ int s9_jpeg_fuse_streams(s9_io_t in_jpg[3],
                 st.mpf_patch.little_endian   = uhdr_locs.mpf_le;
                 st.mpf_patch.entry0_size_off = uhdr_locs.e0_sz_off;
                 st.mpf_patch.entry0_size_val = st.primary_bytes;
-                if (has_mpf2) {
-                    st.mpf_patch.entry1_size_off = uhdr_locs.e1_sz_off;
-                    st.mpf_patch.entry1_size_val = st.mpf_preview_bytes;
-                    st.mpf_patch.entry1_off_off  = uhdr_locs.e1_off_off;
-                    st.mpf_patch.entry1_off_val  = mp2_start - uhdr_locs.mpf_tiff_off;
-                    st.mpf_patch.has_entry2      = false;
-                } else {
-                    st.mpf_patch.entry1_size_off = uhdr_locs.e1_sz_off;
-                    st.mpf_patch.entry1_size_val = st.gainmap_bytes;
-                    st.mpf_patch.entry1_off_off  = uhdr_locs.e1_off_off;
-                    st.mpf_patch.entry1_off_val  = gm_start - uhdr_locs.mpf_tiff_off;
-                    st.mpf_patch.has_entry2      = false;
-                }
+                st.mpf_patch.entry1_size_off = uhdr_locs.e1_sz_off;
+                st.mpf_patch.entry1_size_val = st.gainmap_bytes;
+                st.mpf_patch.entry1_off_off  = uhdr_locs.e1_off_off;
+                st.mpf_patch.entry1_off_val  = gm_start - uhdr_locs.mpf_tiff_off;
+                st.mpf_patch.has_entry2      = false;
                 st.mpf_patch.has_xmp_gc      = true;
                 st.mpf_patch.xmp_body_off    = uhdr_locs.xmp_body_off;
                 st.mpf_patch.xmp_body_cap    = uhdr_locs.xmp_body_cap;

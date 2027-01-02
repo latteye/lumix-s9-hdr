@@ -76,11 +76,15 @@ class BITMAPINFOHEADER(ctypes.Structure):
 
 
 def main() -> None:
-    cjk_cps = sorted({ord(c) for s in ALL_STRINGS for c in s if ord(c) > 127})
+    menu_src = Path(__file__).resolve().parent.parent / "platform" / "venus" / "s9_hdr_menu.c"
+    extra_text = menu_src.read_text(encoding="utf-8") if menu_src.exists() else ""
+    cjk_cps = sorted({ord(c) for s in ALL_STRINGS for c in s if ord(c) > 127} |
+                     {ord(c) for c in extra_text if 0x3400 <= ord(c) <= 0x9FFF})
     gdi32 = ctypes.windll.gdi32
     sz = 18
+    pad_sz = 32
     hdc = gdi32.CreateCompatibleDC(0)
-    bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), sz, -sz, 1, 32, 0, 0, 0, 0, 0, 0)
+    bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), pad_sz, -pad_sz, 1, 32, 0, 0, 0, 0, 0, 0)
     bits = ctypes.c_void_p()
     hbmp = gdi32.CreateDIBSection(hdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
     gdi32.SelectObject(hdc, hbmp)
@@ -88,6 +92,18 @@ def main() -> None:
     gdi32.SelectObject(hdc, hfont)
     gdi32.SetBkColor(hdc, 0x000000)
     gdi32.SetTextColor(hdc, 0xFFFFFF)
+
+    arr = (ctypes.c_uint32 * (pad_sz * pad_sz)).from_address(bits.value)
+    ctypes.memset(bits, 0, pad_sz * pad_sz * 4)
+    gdi32.TextOutW(hdc, 4, 4, "国", 1)
+    ref_top, ref_bot = pad_sz, -1
+    for y in range(pad_sz):
+        base = y * pad_sz
+        for x in range(pad_sz):
+            if (arr[base + x] & 0xFF) >= 100:
+                if y < ref_top: ref_top = y
+                if y > ref_bot: ref_bot = y
+    base_y0 = ((ref_top + ref_bot) // 2 - (sz // 2)) if ref_bot >= ref_top else 4
 
     lines = [
         "#ifndef S9_CJK_GLYPHS_H",
@@ -107,16 +123,37 @@ def main() -> None:
     ]
 
     for cp in cjk_cps:
-        ctypes.memset(bits, 0, sz * sz * 4)
+        ctypes.memset(bits, 0, pad_sz * pad_sz * 4)
         ch = chr(cp)
-        gdi32.TextOutW(hdc, 0, -1, ch, 1)
-        arr = (ctypes.c_uint32 * (sz * sz)).from_address(bits.value)
+        gdi32.TextOutW(hdc, 4, 4, ch, 1)
+        min_x, max_x = pad_sz, -1
+        min_y, max_y = pad_sz, -1
+        for y in range(pad_sz):
+            base = y * pad_sz
+            for x in range(pad_sz):
+                if (arr[base + x] & 0xFF) >= 100:
+                    if x < min_x: min_x = x
+                    if x > max_x: max_x = x
+                    if y < min_y: min_y = y
+                    if y > max_y: max_y = y
+        src_y0 = base_y0
+        if max_y >= min_y:
+            if max_y >= src_y0 + sz: src_y0 = max_y - sz + 1
+            if min_y < src_y0: src_y0 = min_y
+        src_y0 = max(0, min(pad_sz - sz, src_y0))
+        src_x0 = 4
+        if max_x >= min_x:
+            if max_x >= src_x0 + sz: src_x0 = max_x - sz + 1
+            if min_x < src_x0: src_x0 = min_x
+        src_x0 = max(0, min(pad_sz - sz, src_x0))
+
         b_arr = []
-        for y in range(sz):
+        for dy in range(sz):
             m = 0
-            for x in range(sz):
-                if (arr[y * sz + x] & 0xFF) >= 100:
-                    m |= (1 << x)
+            base = (src_y0 + dy) * pad_sz + src_x0
+            for dx in range(sz):
+                if (arr[base + dx] & 0xFF) >= 100:
+                    m |= (1 << dx)
             b_arr.extend([m & 0xFF, (m >> 8) & 0xFF, (m >> 16) & 0xFF])
         hex_bytes = ",".join(f"0x{b:02X}U" for b in b_arr)
         lines.append(f"    {{ 0x{cp:04X}U, {{ {hex_bytes} }} }},")

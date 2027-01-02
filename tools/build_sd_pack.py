@@ -534,17 +534,20 @@ def write_default_cfg() -> bytes:
     return cfg
 
 
-def build_release_zip(s9auto_bytes: bytes, dat_bytes: bytes, cfg_bytes: bytes) -> Path:
+def build_release_zip(s9auto_bytes: bytes, dat_bytes: bytes, cfg_bytes: bytes, font_bytes: bytes) -> Path:
     header = REPO_ROOT / "include" / "s9hdr" / "s9hdr.h"
     version, = (line.split('"')[1] for line in header.read_text(encoding="utf-8").splitlines()
                 if line.startswith("#define S9HDR_VERSION_STRING "))
     zip_path = SD_ROOT / f"lumix-s9-hdr-v{version}-fw0210.zip"
+    entries = [
+        ("S9AUTO.BIN", s9auto_bytes),
+        ("S9HDR.DAT", dat_bytes),
+        ("S9HDR.CFG", cfg_bytes),
+    ]
+    if font_bytes:
+        entries.append(("S9FONT.BIN", font_bytes))
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for arcname, payload in (
-            ("S9AUTO.BIN", s9auto_bytes),
-            ("S9HDR.DAT", dat_bytes),
-            ("S9HDR.CFG", cfg_bytes),
-        ):
+        for arcname, payload in entries:
             zi = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
             zi.compress_type = zipfile.ZIP_DEFLATED
             zf.writestr(zi, payload)
@@ -555,11 +558,17 @@ def main() -> int:
     zig = find_zig()
     print(f"[build_sd_pack] Using Zig: {zig}")
 
+    font_path = SD_ROOT / "S9FONT.BIN"
+    gen_font = REPO_ROOT / "tools" / "gen_cjk_font.py"
+    if gen_font.exists():
+        subprocess.run([sys.executable, str(gen_font), str(font_path)], check=True)
+    font_bytes = font_path.read_bytes() if font_path.exists() else b""
+
     dat_bytes, syms = compile_s9hdr_dat(zig)
     dat_fnv = fnv1a32(dat_bytes)
     s9auto_bytes = assemble_s9auto_bin(zig, len(dat_bytes), dat_fnv)
     cfg_bytes = write_default_cfg()
-    rel_zip = build_release_zip(s9auto_bytes, dat_bytes, cfg_bytes)
+    rel_zip = build_release_zip(s9auto_bytes, dat_bytes, cfg_bytes, font_bytes)
 
     bss_start = syms.get("__bss_start", 0)
     bss_end = syms.get("__bss_end", 0)

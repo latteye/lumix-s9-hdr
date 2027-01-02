@@ -356,6 +356,7 @@ class VenusEmulator:
         self.mu.mem_map(DISP1_MMIO_BASE, 0x00010000, UC_PROT_ALL)  # DISP1 LCD graphics channels (Ch0/Ch1)
         self.mu.mem_map(0x01E000000, 0x00010000, UC_PROT_ALL)  # BIS / Gyro live hardware struct
         self.mu.mem_map(0x10F800000, 0x00300000, UC_PROT_ALL)  # EEPROM + DRIVE_BYTE + CRE/GET_MPL
+        self.mu.mem_map(0x1107A0000, 0x00020000, UC_PROT_ALL)  # Stock LUT library persistent backup (0x1107AD380)
         self.mu.mem_map(0x116340000, 0x00010000, UC_PROT_ALL)  # BIS_GLOBAL_ADDR (0x116347640)
         self.mu.mem_map(0x116440000, 0x00010000, UC_PROT_ALL)  # DISP_GATE_1..3
         self.mu.mem_map(0x116520000, 0x00030000, UC_PROT_ALL)  # P06 UI state + Menu Settings + LUT RAM names
@@ -1471,9 +1472,9 @@ def test_scenario_8_raw14_dual_core_and_split_hud(s9auto_body: bytes, dat: bytes
 
     def _hud_spy(mu, addr, size, _):
         if emu.osd_enabled and emu.osd_fb_va:
-            # Card x = 960 - 224 = 736; bar_x = 746; bar1_y = 23+17 = 40; bar2_y = 55+17 = 72
-            px_rw2 = struct.unpack("<I", mu.mem_read(emu.osd_fb_va + (40 * 960 + 750) * 4, 4))[0]
-            px_jpg = struct.unpack("<I", mu.mem_read(emu.osd_fb_va + (72 * 960 + 750) * 4, 4))[0]
+            # Card x = 960 - 224 = 736; hud_y = 60; bar_x = 746; bar1_y = 65+17 = 82; bar2_y = 97+17 = 114
+            px_rw2 = struct.unpack("<I", mu.mem_read(emu.osd_fb_va + (82 * 960 + 750) * 4, 4))[0]
+            px_jpg = struct.unpack("<I", mu.mem_read(emu.osd_fb_va + (114 * 960 + 750) * 4, 4))[0]
             if (px_rw2 >> 24) == 0xFF and (px_jpg >> 24) == 0xFF:
                 saw_dual_bars[0] = True
             if px_jpg == 0xFF63B428 and px_rw2 == 0xFF00A9F2:

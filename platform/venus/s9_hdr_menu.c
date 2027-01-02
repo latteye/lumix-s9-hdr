@@ -82,11 +82,79 @@ static void cycle_item(s9_hdr_cfg_t *c, uint8_t cursor, int delta) {
     } else if (cursor == 9U) {
         c->fast_fuse = (uint8_t)(c->fast_fuse ? 0U : 1U);
     } else if (cursor == 10U) {
-        c->ultra_hdr = (uint8_t)(c->ultra_hdr ? 0U : 1U);
+        c->ultra_hdr = (uint8_t)((c->ultra_hdr + 3U + (uint8_t)(delta < 0 ? 2U : 1U)) % 3U);
     }
 }
 
-#define S9_LUT_VISIBLE_ROWS 7U
+#define S9_LUT_VISIBLE_ROWS 8U
+
+/*
+ * Row layout in Left Floating Sidebar:
+ *   - Virtual Favorites view (in_fav_view == 1): rows 0 .. fav_count - 1
+ *   - Root directory (dir_depth == 0):           row 0 = [★ 收藏], row 1 = [OFF] stock, rows 2.. = catalog[row - 2]
+ *   - Subdirectory (dir_depth > 0):              rows 0 .. count - 1 = catalog[row]
+ */
+static uint32_t lut_browser_total_rows(void) {
+    if (g_crazy_lut.in_fav_view != 0U) {
+        return (uint32_t)g_crazy_lut.fav_count;
+    }
+    uint32_t count = g_crazy_lut.catalog.count;
+    return (g_crazy_lut.dir_depth == 0U) ? (count + 2U) : count;
+}
+
+static bool lut_browser_row_is_fav_folder(uint32_t row) {
+    return (g_crazy_lut.in_fav_view == 0U && g_crazy_lut.dir_depth == 0U && row == 0U);
+}
+
+static bool lut_browser_row_is_off(uint32_t row) {
+    return (g_crazy_lut.in_fav_view == 0U && g_crazy_lut.dir_depth == 0U && row == 1U);
+}
+
+static int32_t lut_browser_row_to_entry_idx(uint32_t row) {
+    if (g_crazy_lut.in_fav_view != 0U) return -2; /* Virtual favorites use fav_paths[row] */
+    if (g_crazy_lut.dir_depth == 0U) {
+        if (row < 2U) return -1;
+        return (int32_t)(row - 2U);
+    }
+    return (int32_t)row;
+}
+
+static void lut_copy_str(char *dst, size_t cap, const char *src) {
+    size_t n = 0U;
+    if (!dst || cap == 0U) return;
+    if (src) {
+        while (src[n] != '\0' && n + 1U < cap) {
+            dst[n] = src[n];
+            n++;
+        }
+    }
+    dst[n] = '\0';
+}
+
+/* Extract the target relative path for a selectable LUT row; returns false for folders/[收藏]. */
+static bool lut_browser_get_row_target(uint32_t row, int32_t *out_idx, char *out_rel, size_t out_cap) {
+    if (out_rel && out_cap > 0U) out_rel[0] = '\0';
+    if (g_crazy_lut.in_fav_view != 0U) {
+        if (!g_crazy_lut.fav_paths || row >= g_crazy_lut.fav_count) return false;
+        if (out_idx) *out_idx = -2;
+        lut_copy_str(out_rel, out_cap, g_crazy_lut.fav_paths[row]);
+        return true;
+    }
+    if (lut_browser_row_is_fav_folder(row)) return false;
+    if (lut_browser_row_is_off(row)) {
+        if (out_idx) *out_idx = -1;
+        return true;
+    }
+    int32_t idx = lut_browser_row_to_entry_idx(row);
+    if (idx < 0 || (uint32_t)idx >= g_crazy_lut.catalog.count || !g_crazy_lut.catalog.entries) {
+        return false;
+    }
+    const s9_lut_entry_t *ent = &g_crazy_lut.catalog.entries[idx];
+    if ((ent->flags & S9_LUT_FLAG_DIR) != 0U) return false;
+    if (out_idx) *out_idx = idx;
+    s9_crazy_lut_build_entry_rel_path(&g_crazy_lut, ent, out_rel, out_cap);
+    return true;
+}
 
 static void lut_browser_clamp_scroll(s9_hdr_menu_state_t *st, uint32_t total_rows) {
     if (!st) return;
@@ -110,20 +178,77 @@ static void lut_browser_clamp_scroll(s9_hdr_menu_state_t *st, uint32_t total_row
     }
 }
 
+static void lut_browser_capture_snapshot(s9_hdr_menu_state_t *st) {
+    if (!st || st->lut_snapshot_valid) return;
+    const s9_crazy_lut_channel_t *ch = &g_crazy_lut.ch[0];
+    st->lut_snapshot_valid = true;
+    st->lut_snap_was_active = ch->active ? 1U : 0U;
+    lut_copy_str(st->lut_snap_rel_path, sizeof(st->lut_snap_rel_path),
+                 ch->active ? ch->active_rel_path : "");
+}
+
+static bool lut_str_eq_nocase(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + ('a' - 'A')) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + ('a' - 'A')) : *b;
+        if (ca != cb) return false;
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
 static void lut_browser_sync_cursor(s9_hdr_menu_state_t *st) {
     if (!st) return;
     st->lut_ch = 0U;
-    uint32_t count = g_crazy_lut.catalog.count;
-    uint32_t total_rows = count + 1U; /* Row 0 = OFF (stock), Row 1..N = LUTs */
+    uint32_t total_rows = lut_browser_total_rows();
     const s9_crazy_lut_channel_t *ch = &g_crazy_lut.ch[0];
-    if (ch->active && ch->catalog_idx >= 0 && (uint32_t)ch->catalog_idx < count) {
-        st->lut_cursor = (uint16_t)(ch->catalog_idx + 1);
-    } else if (count > 0U && st->lut_cursor == 0U) {
-        st->lut_cursor = 1U; /* Land directly on first LUT */
+    if (g_crazy_lut.in_fav_view != 0U) {
+        if (ch->active && g_crazy_lut.fav_paths) {
+            for (uint32_t i = 0U; i < g_crazy_lut.fav_count; ++i) {
+                if (lut_str_eq_nocase(g_crazy_lut.fav_paths[i], ch->active_rel_path)) {
+                    st->lut_cursor = (uint16_t)i;
+                    lut_browser_clamp_scroll(st, total_rows);
+                    return;
+                }
+            }
+        }
+    } else if (ch->active && g_crazy_lut.catalog.entries != NULL) {
+        for (uint32_t i = 0U; i < g_crazy_lut.catalog.count; ++i) {
+            if (s9_crazy_lut_entry_is_active(&g_crazy_lut, 0U, &g_crazy_lut.catalog.entries[i])) {
+                st->lut_cursor = (uint16_t)((g_crazy_lut.dir_depth == 0U) ? (i + 2U) : i);
+                lut_browser_clamp_scroll(st, total_rows);
+                return;
+            }
+        }
+    }
+    if (total_rows == 0U) {
+        st->lut_cursor = 0U;
     } else if (st->lut_cursor >= total_rows) {
-        st->lut_cursor = (count > 0U) ? 1U : 0U;
+        st->lut_cursor = 0U;
     }
     lut_browser_clamp_scroll(st, total_rows);
+}
+
+static void lut_browser_queue_preview_for_cursor(s9_hdr_menu_state_t *st) {
+    if (!st) return;
+    uint32_t total_rows = lut_browser_total_rows();
+    if (total_rows == 0U) {
+        st->lut_preview_requested = false;
+        return;
+    }
+    int32_t idx = -1;
+    char rel[192];
+    if (!lut_browser_get_row_target(st->lut_cursor, &idx, rel, sizeof(rel))) {
+        /* Stepping over [★ 收藏] or [目录] never triggers LUT preview flicker */
+        st->lut_preview_requested = false;
+        return;
+    }
+    st->lut_apply_ch = 0U;
+    st->lut_apply_idx = idx;
+    lut_copy_str(st->lut_apply_rel_path, sizeof(st->lut_apply_rel_path), rel);
+    st->lut_preview_requested = true;
 }
 
 bool s9_hdr_menu_handle_key(s9_hdr_menu_state_t *st, s9_hdr_key_t key) {
@@ -133,6 +258,7 @@ bool s9_hdr_menu_handle_key(s9_hdr_menu_state_t *st, s9_hdr_key_t key) {
         st->menu_open = true;
         st->active_tab = (uint8_t)S9_MENU_TAB_LUT;
         st->tab_focus = false;
+        lut_browser_capture_snapshot(st);
         lut_browser_sync_cursor(st);
         return true;
     }
@@ -141,81 +267,125 @@ bool s9_hdr_menu_handle_key(s9_hdr_menu_state_t *st, s9_hdr_key_t key) {
         st->menu_open = !st->menu_open;
         st->active_tab = (uint8_t)S9_MENU_TAB_HDR;
         st->tab_focus = false;
+        if (!st->menu_open && st->lut_snapshot_valid) {
+            st->lut_cancel_requested = true;
+        }
         return true;
     }
 
     if (key == S9_KEY_BACK) {
         if (!st->menu_open) return false;
+        bool was_lut = (st->active_tab == (uint8_t)S9_MENU_TAB_LUT);
         st->menu_open = false;
         st->active_tab = (uint8_t)S9_MENU_TAB_HDR;
         st->tab_focus = false;
+        st->lut_preview_requested = false;
+        if (was_lut && st->lut_snapshot_valid) {
+            st->lut_cancel_requested = true;
+        }
         return true;
     }
 
     if (key == S9_KEY_QUICK) {
         if (st->menu_open && st->active_tab == (uint8_t)S9_MENU_TAB_LUT) {
-            return false; /* Keep single-LUT menu clean; Q only toggles HDR mode */
+            /* Q inside LUT sidebar toggles favorite immediately (or rescans if root is empty) */
+            if (g_crazy_lut.in_fav_view == 0U && g_crazy_lut.catalog.count == 0U) {
+                st->lut_rescan_requested = true;
+                return true;
+            }
+            key = S9_KEY_FAV_TOGGLE;
+        } else {
+            st->cfg.mode = (uint8_t)((st->cfg.mode + 1U) % 3U);
+            st->dirty = true;
+            return true;
         }
-        st->cfg.mode = (uint8_t)((st->cfg.mode + 1U) % 3U);
-        st->dirty = true;
-        return true;
     }
 
     if (!st->menu_open) {
         return false;
     }
 
-    if (key == S9_KEY_TAB) {
-        st->active_tab = (st->active_tab == (uint8_t)S9_MENU_TAB_HDR)
-                         ? (uint8_t)S9_MENU_TAB_LUT
-                         : (uint8_t)S9_MENU_TAB_HDR;
-        st->tab_focus = false;
-        if (st->active_tab == (uint8_t)S9_MENU_TAB_LUT) {
-            lut_browser_sync_cursor(st);
+    if (key == S9_KEY_FAV_TOGGLE) {
+        if (st->active_tab != (uint8_t)S9_MENU_TAB_LUT) return false;
+        int32_t idx = -1;
+        char rel[192];
+        if (!lut_browser_get_row_target(st->lut_cursor, &idx, rel, sizeof(rel)) || rel[0] == '\0') {
+            return false; /* Ignore [收藏], [OFF], and [目录] folders */
         }
+        int delta = s9_crazy_lut_fav_toggle(&g_crazy_lut, rel);
+        if (delta != 0) {
+            st->lut_fav_save_requested = true;
+            st->lut_status = (delta > 0) ? 4U : 5U; /* 4 = 已加入收藏, 5 = 已移出收藏 */
+            if (g_crazy_lut.in_fav_view != 0U) {
+                uint32_t new_total = lut_browser_total_rows();
+                lut_browser_clamp_scroll(st, new_total);
+                if (new_total > 0U) {
+                    lut_browser_queue_preview_for_cursor(st);
+                } else {
+                    st->lut_preview_requested = false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    if (key == S9_KEY_LUT_NATIVE) {
+        if (!st->menu_open || st->active_tab != (uint8_t)S9_MENU_TAB_LUT) {
+            return false; /* Strictly decoupled: LUT key does nothing in HDR menu */
+        }
+        int32_t idx = -1;
+        char rel[192];
+        if (lut_browser_get_row_target(st->lut_cursor, &idx, rel, sizeof(rel))) {
+            st->lut_apply_ch = 0U;
+            st->lut_apply_idx = idx;
+            lut_copy_str(st->lut_apply_rel_path, sizeof(st->lut_apply_rel_path), rel);
+            st->lut_commit_requested = true;
+            st->lut_status = 1U;
+            st->dirty = true;
+        }
+        st->lut_preview_requested = false;
+        st->lut_snapshot_valid = false;
+        st->lut_open_native_requested = true;
+        st->menu_open = false;
+        st->active_tab = (uint8_t)S9_MENU_TAB_HDR;
+        st->tab_focus = false;
         return true;
     }
 
-    /* Left Vertical Tab Rail Focus (native LUMIX navigation: LEFT -> rail, UP/DOWN -> tab, RIGHT/SET -> pane) */
-    if (st->tab_focus) {
-        switch (key) {
-            case S9_KEY_UP:
-            case S9_KEY_DOWN:
-            case S9_KEY_DIAL_L:
-            case S9_KEY_DIAL_R:
-                st->active_tab = (st->active_tab == (uint8_t)S9_MENU_TAB_HDR)
-                                 ? (uint8_t)S9_MENU_TAB_LUT
-                                 : (uint8_t)S9_MENU_TAB_HDR;
-                if (st->active_tab == (uint8_t)S9_MENU_TAB_LUT) {
-                    lut_browser_sync_cursor(st);
-                }
-                return true;
-            case S9_KEY_RIGHT:
-            case S9_KEY_OK:
-                st->tab_focus = false;
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    /* Tab 1: Clean Single-LUT 1024 Browser (Row 0 = OFF/stock, Row 1..N = SD:\LUTS files) */
+    /* Independent LUT Left Floating Sidebar — completely decoupled from HDR menu */
     if (st->active_tab == (uint8_t)S9_MENU_TAB_LUT) {
         uint32_t count = g_crazy_lut.catalog.count;
-        uint32_t total_rows = count + 1U;
+        uint32_t total_rows = lut_browser_total_rows();
         switch (key) {
             case S9_KEY_LEFT:
-                st->tab_focus = true;
-                return true;
+                st->lut_preview_requested = false;
+                if (g_crazy_lut.in_fav_view != 0U) {
+                    g_crazy_lut.in_fav_view = 0U;
+                    st->lut_cursor = 0U; /* Land back on [★ 收藏] row at root */
+                    st->lut_scroll = 0U;
+                    return true;
+                }
+                if (g_crazy_lut.dir_depth > 0U) {
+                    st->lut_dir_leave_requested = true;
+                    return true;
+                }
+                return false; /* Never jump from LUT sidebar into HDR menu */
             case S9_KEY_UP:
-                st->lut_cursor = (uint16_t)((st->lut_cursor == 0U)
-                                            ? (total_rows - 1U)
-                                            : (st->lut_cursor - 1U));
-                lut_browser_clamp_scroll(st, total_rows);
+                if (total_rows > 0U) {
+                    st->lut_cursor = (uint16_t)((st->lut_cursor == 0U)
+                                                ? (total_rows - 1U)
+                                                : (st->lut_cursor - 1U));
+                    lut_browser_clamp_scroll(st, total_rows);
+                    lut_browser_queue_preview_for_cursor(st);
+                }
                 return true;
             case S9_KEY_DOWN:
-                st->lut_cursor = (uint16_t)((st->lut_cursor + 1U) % total_rows);
-                lut_browser_clamp_scroll(st, total_rows);
+                if (total_rows > 0U) {
+                    st->lut_cursor = (uint16_t)((st->lut_cursor + 1U) % total_rows);
+                    lut_browser_clamp_scroll(st, total_rows);
+                    lut_browser_queue_preview_for_cursor(st);
+                }
                 return true;
             case S9_KEY_DIAL_L:
                 if (total_rows > 1U) {
@@ -227,9 +397,9 @@ bool s9_hdr_menu_handle_key(s9_hdr_menu_state_t *st, s9_hdr_key_t key) {
                         st->lut_cursor = (uint16_t)(st->lut_cursor - 10U);
                     }
                     lut_browser_clamp_scroll(st, total_rows);
+                    lut_browser_queue_preview_for_cursor(st);
                 }
                 return true;
-            case S9_KEY_RIGHT:
             case S9_KEY_DIAL_R:
                 if (total_rows > 1U) {
                     if ((uint32_t)st->lut_cursor + 1U >= total_rows) {
@@ -240,34 +410,108 @@ bool s9_hdr_menu_handle_key(s9_hdr_menu_state_t *st, s9_hdr_key_t key) {
                         st->lut_cursor = (uint16_t)(st->lut_cursor + 10U);
                     }
                     lut_browser_clamp_scroll(st, total_rows);
+                    lut_browser_queue_preview_for_cursor(st);
                 }
                 return true;
-            case S9_KEY_OK:
-                if (count == 0U) {
-                    st->lut_rescan_requested = true;
+            case S9_KEY_RIGHT: {
+                if (lut_browser_row_is_fav_folder(st->lut_cursor)) {
+                    g_crazy_lut.in_fav_view = 1U;
+                    st->lut_cursor = 0U;
+                    st->lut_scroll = 0U;
+                    if (g_crazy_lut.fav_count > 0U) {
+                        lut_browser_queue_preview_for_cursor(st);
+                    } else {
+                        st->lut_preview_requested = false;
+                    }
                     return true;
                 }
+                int32_t idx = lut_browser_row_to_entry_idx(st->lut_cursor);
+                if (idx >= 0 && (uint32_t)idx < count && g_crazy_lut.catalog.entries != NULL &&
+                    (g_crazy_lut.catalog.entries[idx].flags & S9_LUT_FLAG_DIR) != 0U) {
+                    lut_copy_str(st->lut_dir_target, sizeof(st->lut_dir_target),
+                                 g_crazy_lut.catalog.entries[idx].rel_path);
+                    st->lut_dir_enter_requested = true;
+                    st->lut_preview_requested = false;
+                    return true;
+                }
+                if (total_rows > 1U) {
+                    if ((uint32_t)st->lut_cursor + 1U >= total_rows) {
+                        st->lut_cursor = 0U;
+                    } else if ((uint32_t)st->lut_cursor + S9_LUT_VISIBLE_ROWS >= total_rows) {
+                        st->lut_cursor = (uint16_t)(total_rows - 1U);
+                    } else {
+                        st->lut_cursor = (uint16_t)(st->lut_cursor + S9_LUT_VISIBLE_ROWS);
+                    }
+                    lut_browser_clamp_scroll(st, total_rows);
+                    lut_browser_queue_preview_for_cursor(st);
+                }
+                return true;
+            }
+            case S9_KEY_OK: {
+                if (lut_browser_row_is_fav_folder(st->lut_cursor)) {
+                    g_crazy_lut.in_fav_view = 1U;
+                    st->lut_cursor = 0U;
+                    st->lut_scroll = 0U;
+                    if (g_crazy_lut.fav_count > 0U) {
+                        lut_browser_queue_preview_for_cursor(st);
+                    } else {
+                        st->lut_preview_requested = false;
+                    }
+                    return true;
+                }
+                if (total_rows == 0U) {
+                    if (g_crazy_lut.in_fav_view != 0U) {
+                        g_crazy_lut.in_fav_view = 0U;
+                        st->lut_cursor = 0U;
+                        st->lut_scroll = 0U;
+                    } else if (g_crazy_lut.dir_depth > 0U) {
+                        st->lut_dir_leave_requested = true;
+                    } else {
+                        st->lut_rescan_requested = true;
+                    }
+                    return true;
+                }
+                int32_t idx = lut_browser_row_to_entry_idx(st->lut_cursor);
+                if (idx >= 0 && (uint32_t)idx < count && g_crazy_lut.catalog.entries != NULL &&
+                    (g_crazy_lut.catalog.entries[idx].flags & S9_LUT_FLAG_DIR) != 0U) {
+                    lut_copy_str(st->lut_dir_target, sizeof(st->lut_dir_target),
+                                 g_crazy_lut.catalog.entries[idx].rel_path);
+                    st->lut_dir_enter_requested = true;
+                    st->lut_preview_requested = false;
+                    return true;
+                }
+                char rel[192];
+                if (!lut_browser_get_row_target(st->lut_cursor, &idx, rel, sizeof(rel))) {
+                    return false;
+                }
+                /* Commit highlighted LUT or [OFF] and close sidebar back to shooting! */
                 st->lut_apply_ch = 0U;
-                st->lut_apply_idx = (int32_t)st->lut_cursor - 1; /* Row 0 -> -1 (OFF), Row 1+ -> 0..count-1 */
-                st->lut_apply_requested = true;
+                st->lut_apply_idx = idx;
+                lut_copy_str(st->lut_apply_rel_path, sizeof(st->lut_apply_rel_path), rel);
+                st->lut_preview_requested = false;
+                st->lut_commit_requested = true;
+                st->lut_snapshot_valid = false;
                 st->lut_status = 1U;
+                st->menu_open = false;
+                st->active_tab = (uint8_t)S9_MENU_TAB_HDR;
+                st->tab_focus = false;
                 st->dirty = true;
                 return true;
+            }
             default:
                 return false;
         }
     }
 
+    /* Pure 12-item HDR Menu (opened exclusively via DEL+Q / configured HDR wake key) */
     switch (key) {
-        case S9_KEY_LEFT:
-            st->tab_focus = true;
-            return true;
         case S9_KEY_UP:
             st->cursor = (uint8_t)((st->cursor + S9_HDR_MENU_ITEM_COUNT - 1U) % S9_HDR_MENU_ITEM_COUNT);
             return true;
         case S9_KEY_DOWN:
             st->cursor = (uint8_t)((st->cursor + 1U) % S9_HDR_MENU_ITEM_COUNT);
             return true;
+        case S9_KEY_LEFT:
         case S9_KEY_DIAL_L:
             if (st->cursor >= 11U) return false;
             cycle_item(&st->cfg, st->cursor, -1);
@@ -275,23 +519,11 @@ bool s9_hdr_menu_handle_key(s9_hdr_menu_state_t *st, s9_hdr_key_t key) {
             return true;
         case S9_KEY_RIGHT:
         case S9_KEY_DIAL_R:
-            if (st->cursor == 12U) {
-                st->active_tab = (uint8_t)S9_MENU_TAB_LUT;
-                st->tab_focus = false;
-                lut_browser_sync_cursor(st);
-                return true;
-            }
             if (st->cursor == 11U) return false;
             cycle_item(&st->cfg, st->cursor, +1);
             st->dirty = true;
             return true;
         case S9_KEY_OK:
-            if (st->cursor == 12U) {
-                st->active_tab = (uint8_t)S9_MENU_TAB_LUT;
-                st->tab_focus = false;
-                lut_browser_sync_cursor(st);
-                return true;
-            }
             if (st->cursor == 11U) {
                 if (st->busy != S9_HDR_FUSING) {
                     st->fuse_now_requested = true;
@@ -410,7 +642,7 @@ int s9_hdr_cfg_save(s9_io_t *io, const s9_hdr_cfg_t *cfg) {
     rec[9] = cfg->deghost_level;
     rec[10] = cfg->shoulder_pct;
     rec[11] = (uint8_t)(((cfg->wake_key <= 2U) ? cfg->wake_key : 0U) |
-                        (cfg->ultra_hdr ? 0x08U : 0x00U) |
+                        ((cfg->ultra_hdr == 1U) ? 0x08U : ((cfg->ultra_hdr >= 2U) ? 0x04U : 0x00U)) |
                         (cfg->keep_rw2 ? 0x00U : 0x10U) |
                         (cfg->raw14_en ? 0x00U : 0x20U) |
                         (cfg->fast_fuse ? 0x40U : 0x00U) |
@@ -451,7 +683,7 @@ int s9_hdr_cfg_load(s9_io_t *io, s9_hdr_cfg_t *out_cfg) {
     out_cfg->deghost_level = (rec[9] <= 2U) ? rec[9] : 1U;
     out_cfg->shoulder_pct = (rec[10] >= 35U && rec[10] <= 90U) ? rec[10] : 65U;
     out_cfg->wake_key = ((rec[11] & 0x03U) <= 2U) ? (rec[11] & 0x03U) : 0U;
-    out_cfg->ultra_hdr = (rec[11] & 0x08U) ? 1U : 0U;
+    out_cfg->ultra_hdr = (rec[11] & 0x04U) ? 2U : ((rec[11] & 0x08U) ? 1U : 0U);
     out_cfg->keep_rw2 = (rec[11] & 0x10U) ? 0U : 1U;
     out_cfg->raw14_en = (rec[11] & 0x20U) ? 0U : 1U;
     out_cfg->fast_fuse = (rec[11] & 0x40U) ? 1U : 0U;
@@ -782,6 +1014,39 @@ static void osd_fill_rect(uint32_t *fb, uint32_t w, uint32_t h,
     }
 }
 
+static const uint8_t *g_ext_font_glyphs = NULL;
+static uint16_t       g_ext_font_first  = 0U;
+static uint32_t       g_ext_font_count  = 0U;
+static uint16_t       g_ext_font_dim    = 0U; /* 16 (S9FT v1) or 24 (S9FT v2 native) */
+static uint16_t       g_ext_font_stride = 0U; /* 32 bytes (16x16) or 72 bytes (24x24) */
+
+void s9_hdr_osd_set_ext_font(const void *font_bin, size_t font_bytes) {
+    g_ext_font_glyphs = NULL;
+    g_ext_font_first  = 0U;
+    g_ext_font_count  = 0U;
+    g_ext_font_dim    = 0U;
+    g_ext_font_stride = 0U;
+    if (!font_bin || font_bytes < 16U) return;
+    const uint8_t *b = (const uint8_t *)font_bin;
+    if (b[0] != 'S' || b[1] != '9' || b[2] != 'F' || b[3] != 'T') return;
+    uint16_t ver = (uint16_t)b[4] | ((uint16_t)b[5] << 8);
+    uint16_t gw  = (uint16_t)b[6] | ((uint16_t)b[7] << 8);
+    uint16_t gh  = (uint16_t)b[8] | ((uint16_t)b[9] << 8);
+    uint16_t fcp = (uint16_t)b[10] | ((uint16_t)b[11] << 8);
+    uint32_t cnt = (uint32_t)b[12] | ((uint32_t)b[13] << 8) |
+                   ((uint32_t)b[14] << 16) | ((uint32_t)b[15] << 24);
+    uint16_t stride = 0U;
+    if (ver == 1U && gw == 16U && gh == 16U) stride = 32U;
+    else if (ver == 2U && gw == 24U && gh == 24U) stride = 72U;
+    else return;
+    if (cnt == 0U || font_bytes < 16U + (size_t)cnt * (size_t)stride) return;
+    g_ext_font_glyphs = b + 16U;
+    g_ext_font_first  = fcp;
+    g_ext_font_count  = cnt;
+    g_ext_font_dim    = gw;
+    g_ext_font_stride = stride;
+}
+
 static const s9_cjk18_glyph_t *lookup_cjk18(uint16_t cp) {
     uint32_t lo = 0U, hi = S9_CJK18_COUNT;
     while (lo < hi) {
@@ -794,46 +1059,150 @@ static const s9_cjk18_glyph_t *lookup_cjk18(uint16_t cp) {
     return NULL;
 }
 
+static char normalize_cjk_punct(uint16_t cp) {
+    if (cp >= 0xFF01U && cp <= 0xFF5EU) return (char)(cp - 0xFF01U + 0x21U);
+    switch (cp) {
+        case 0x3000U: return ' ';
+        case 0x3001U: return ',';
+        case 0x3002U: return '.';
+        case 0x3010U: return '[';
+        case 0x3011U: return ']';
+        case 0x2014U: return '-';
+        default: return 0;
+    }
+}
+
+static void osd_draw_ascii_glyph(uint32_t *fb, uint32_t w, uint32_t h,
+                                 uint32_t cx, uint32_t y0, uint32_t scale,
+                                 char ch, uint32_t col) {
+    uint8_t rows[7];
+    glyph_5x7(ch, rows);
+    for (uint32_t ry = 0; ry < 7U; ++ry) {
+        for (uint32_t rx = 0; rx < 5U; ++rx) {
+            if ((rows[ry] >> (4U - rx)) & 1U) {
+                osd_fill_rect(fb, w, h, cx + rx * scale, y0 + ry * scale, scale, scale, col);
+            }
+        }
+    }
+}
+
+static void osd_draw_cjk24_from_ext(uint32_t *fb, uint32_t w, uint32_t h,
+                                    uint32_t cx, uint32_t gy0,
+                                    const uint8_t *g24, uint32_t out_dim, uint32_t col) {
+    for (uint32_t dy = 0U; dy < out_dim; ++dy) {
+        uint32_t py = gy0 + dy;
+        if (py >= h) break;
+        uint32_t sy = (out_dim == 24U) ? dy : ((dy * 24U) / out_dim);
+        const uint8_t *rb = g24 + sy * 3U;
+        uint32_t mask = (uint32_t)rb[0] | ((uint32_t)rb[1] << 8) | ((uint32_t)rb[2] << 16);
+        uint32_t *dst_row = fb + (size_t)py * (size_t)w;
+        for (uint32_t dx = 0U; dx < out_dim; ++dx) {
+            uint32_t sx = (out_dim == 24U) ? dx : ((dx * 24U) / out_dim);
+            if (((mask >> sx) & 1U) != 0U && cx + dx < w) {
+                dst_row[cx + dx] = col;
+            }
+        }
+    }
+}
+
+static void osd_draw_cjk18_scaled(uint32_t *fb, uint32_t w, uint32_t h,
+                                  uint32_t cx, uint32_t gy0,
+                                  const s9_cjk18_glyph_t *gl, uint32_t out_dim, uint32_t col) {
+    for (uint32_t dy = 0U; dy < out_dim; ++dy) {
+        uint32_t py = gy0 + dy;
+        if (py >= h) break;
+        uint32_t sy = (out_dim == 18U) ? dy : ((dy * 18U) / out_dim);
+        const uint8_t *rb = &gl->rows[sy * 3U];
+        uint32_t mask = (uint32_t)rb[0] | ((uint32_t)rb[1] << 8) | ((uint32_t)rb[2] << 16);
+        uint32_t *dst_row = fb + (size_t)py * (size_t)w;
+        for (uint32_t dx = 0U; dx < out_dim; ++dx) {
+            uint32_t sx = (out_dim == 18U) ? dx : ((dx * 18U) / out_dim);
+            if (((mask >> sx) & 1U) != 0U && cx + dx < w) {
+                dst_row[cx + dx] = col;
+            }
+        }
+    }
+}
+
 static void osd_draw_text(uint32_t *fb, uint32_t w, uint32_t h,
                           uint32_t x0, uint32_t y0, uint32_t scale,
                           const char *text, uint32_t col) {
     uint32_t cx = x0;
+    uint32_t target_cjk = (scale >= 3U) ? 24U : 18U;
+    uint32_t cjk_adv    = (scale >= 3U) ? 25U : 19U;
     const uint8_t *p = (const uint8_t *)text;
     while (p && *p != 0U) {
         if ((*p & 0x80U) == 0U) {
-            uint8_t rows[7];
-            glyph_5x7((char)*p, rows);
-            for (uint32_t ry = 0; ry < 7U; ++ry) {
-                for (uint32_t rx = 0; rx < 5U; ++rx) {
-                    if ((rows[ry] >> (4U - rx)) & 1U) {
-                        osd_fill_rect(fb, w, h, cx + rx * scale, y0 + ry * scale, scale, scale, col);
-                    }
-                }
-            }
+            osd_draw_ascii_glyph(fb, w, h, cx, y0, scale, (char)*p, col);
             cx += 6U * scale;
             p += 1;
         } else if ((*p & 0xF0U) == 0xE0U && p[1] != 0U && p[2] != 0U) {
             uint16_t cp = (uint16_t)(((uint32_t)(p[0] & 0x0FU) << 12) |
                                      ((uint32_t)(p[1] & 0x3FU) << 6) |
                                       (uint32_t)(p[2] & 0x3FU));
-            const s9_cjk18_glyph_t *gl = lookup_cjk18(cp);
             uint32_t gy0 = (y0 >= 2U) ? (y0 - 2U) : 0U;
-            if (gl) {
-                for (uint32_t ry = 0U; ry < 18U; ++ry) {
-                    uint32_t py = gy0 + ry;
-                    if (py >= h) break;
-                    const uint8_t *rb = &gl->rows[ry * 3U];
-                    uint32_t mask = (uint32_t)rb[0] | ((uint32_t)rb[1] << 8) | ((uint32_t)rb[2] << 16);
-                    uint32_t *dst_row = fb + (size_t)py * (size_t)w;
-                    for (uint32_t rx = 0U; rx < 18U; ++rx) {
-                        if (((mask >> rx) & 1U) != 0U && cx + rx < w) {
-                            dst_row[cx + rx] = col;
+            bool in_ext = (g_ext_font_glyphs != NULL &&
+                           cp >= g_ext_font_first &&
+                           (uint32_t)(cp - g_ext_font_first) < g_ext_font_count);
+            if (cp == 0x2605U) {
+                /* Crisp 5-point star glyph '★' for Favorites */
+                static const uint8_t star7[7] = { 0x04, 0x04, 0x1F, 0x0E, 0x0E, 0x1B, 0x11 };
+                for (uint32_t ry = 0U; ry < 7U; ++ry) {
+                    for (uint32_t rx = 0U; rx < 5U; ++rx) {
+                        if ((star7[ry] >> (4U - rx)) & 1U) {
+                            osd_fill_rect(fb, w, h, cx + rx * scale, y0 + ry * scale, scale, scale, col);
                         }
                     }
                 }
+                cx += 6U * scale;
+            } else if (scale >= 3U && in_ext && g_ext_font_dim == 24U) {
+                /* Razor-sharp native 24x24 YaHei glyph from S9FONT.BIN! */
+                const uint8_t *g24 = g_ext_font_glyphs + (size_t)(cp - g_ext_font_first) * 72U;
+                osd_draw_cjk24_from_ext(fb, w, h, cx, gy0, g24, 24U, col);
+                cx += cjk_adv;
+            } else {
+                const s9_cjk18_glyph_t *gl = lookup_cjk18(cp);
+                if (gl) {
+                    osd_draw_cjk18_scaled(fb, w, h, cx, gy0, gl, target_cjk, col);
+                    cx += cjk_adv;
+                } else if (in_ext && g_ext_font_dim == 24U) {
+                    const uint8_t *g24 = g_ext_font_glyphs + (size_t)(cp - g_ext_font_first) * 72U;
+                    osd_draw_cjk24_from_ext(fb, w, h, cx, gy0, g24, target_cjk, col);
+                    cx += cjk_adv;
+                } else if (in_ext && g_ext_font_dim == 16U) {
+                    const uint8_t *g16 = g_ext_font_glyphs + (size_t)(cp - g_ext_font_first) * 32U;
+                    for (uint32_t dy = 0U; dy < target_cjk; ++dy) {
+                        uint32_t py = gy0 + dy;
+                        if (py >= h) break;
+                        uint32_t sy = (dy * 16U) / target_cjk;
+                        uint32_t mask = (uint32_t)g16[sy * 2U] | ((uint32_t)g16[sy * 2U + 1U] << 8);
+                        uint32_t *dst_row = fb + (size_t)py * (size_t)w;
+                        for (uint32_t dx = 0U; dx < target_cjk; ++dx) {
+                            uint32_t sx = (dx * 16U) / target_cjk;
+                            if (((mask >> sx) & 1U) != 0U && cx + dx < w) {
+                                dst_row[cx + dx] = col;
+                            }
+                        }
+                    }
+                    cx += cjk_adv;
+                } else {
+                    char norm = normalize_cjk_punct(cp);
+                    if (norm != 0) {
+                        osd_draw_ascii_glyph(fb, w, h, cx, y0, scale, norm, col);
+                        cx += 6U * scale;
+                    } else {
+                        osd_fill_rect(fb, w, h, cx + 2U, y0, target_cjk - 4U, target_cjk - 4U, col);
+                        osd_fill_rect(fb, w, h, cx + 4U, y0 + 2U, target_cjk - 8U, target_cjk - 8U,
+                                      S9_OSD_RGBA(0x14, 0x18, 0x20, 0xFF));
+                        cx += cjk_adv;
+                    }
+                }
             }
-            cx += 19U;
             p += 3;
+        } else if ((*p & 0xE0U) == 0xC0U && p[1] != 0U) {
+            p += 2;
+        } else if ((*p & 0xF8U) == 0xF0U && p[1] != 0U && p[2] != 0U && p[3] != 0U) {
+            p += 4;
         } else {
             p += 1;
         }
@@ -897,9 +1266,10 @@ static void osd_draw_hud_pill_inner(uint32_t *argb_fb,
                                     uint32_t height,
                                     const s9_hdr_menu_state_t *st) {
     static const char *const ev_short[4] = {"AUTO", "+-1", "+-2", "+-3"};
-    uint32_t card_x = width - 224U;
-    /* Clear full 212x74 top-right HUD region */
-    osd_fill_rect(argb_fb, width, height, card_x, 14U, 212U, 74U, 0x00000000U);
+    const uint32_t card_x = width - 224U;
+    const uint32_t hud_y  = 60U; /* Shifted down by 1 card height (+42 px) to clear native top-right viewfinder icons */
+    /* Clear full 212x74 top-right HUD region [56..130) */
+    osd_fill_rect(argb_fb, width, height, card_x, hud_y - 4U, 212U, 74U, 0x00000000U);
 
     if (st->cfg.mode == S9_HDR_MODE_OFF && st->busy == S9_HDR_IDLE && !st->menu_open) {
         return;
@@ -909,17 +1279,17 @@ static void osd_draw_hud_pill_inner(uint32_t *argb_fb,
         bool has_rw2 = (st->rw2_active != 0U);
         bool has_jpg = (st->jpg_active != 0U);
         if (has_rw2 && has_jpg) {
-            osd_fill_rect(argb_fb, width, height, card_x, 18U, 206U, 70U, S9_OSD_RGBA(0x14, 0x18, 0x20, 0xEA));
-            osd_fill_rect(argb_fb, width, height, card_x, 18U, 4U,   70U, S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF));
-            osd_draw_single_prog_row(argb_fb, width, height, card_x, 23U, "RW2 HDR", st->rw2_pct);
-            osd_draw_single_prog_row(argb_fb, width, height, card_x, 55U, "JPG HDR", st->jpg_pct);
+            osd_fill_rect(argb_fb, width, height, card_x, hud_y, 206U, 70U, S9_OSD_RGBA(0x14, 0x18, 0x20, 0xEA));
+            osd_fill_rect(argb_fb, width, height, card_x, hud_y, 4U,   70U, S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF));
+            osd_draw_single_prog_row(argb_fb, width, height, card_x, hud_y + 5U,  "RW2 HDR", st->rw2_pct);
+            osd_draw_single_prog_row(argb_fb, width, height, card_x, hud_y + 37U, "JPG HDR", st->jpg_pct);
             return;
         }
         const char *single_lbl = has_jpg ? "JPG HDR" : (has_rw2 ? "RW2 HDR" : "HDR");
         uint8_t single_pct = has_jpg ? st->jpg_pct : (has_rw2 ? st->rw2_pct : st->progress_pct);
-        osd_fill_rect(argb_fb, width, height, card_x, 18U, 206U, 40U, S9_OSD_RGBA(0x14, 0x18, 0x20, 0xEA));
-        osd_fill_rect(argb_fb, width, height, card_x, 18U, 4U,   40U, S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF));
-        osd_draw_single_prog_row(argb_fb, width, height, card_x, 24U, single_lbl, single_pct);
+        osd_fill_rect(argb_fb, width, height, card_x, hud_y, 206U, 40U, S9_OSD_RGBA(0x14, 0x18, 0x20, 0xEA));
+        osd_fill_rect(argb_fb, width, height, card_x, hud_y, 4U,   40U, S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF));
+        osd_draw_single_prog_row(argb_fb, width, height, card_x, hud_y + 6U, single_lbl, single_pct);
         return;
     }
 
@@ -955,9 +1325,9 @@ static void osd_draw_hud_pill_inner(uint32_t *argb_fb,
         (void)str_append(badge, sizeof(badge), bp, ev_short[st->cfg.ev_step % 4U]);
         fg = S9_OSD_RGBA(0xFF, 0xCC, 0x33, 0xFF);
     }
-    osd_fill_rect(argb_fb, width, height, bx, 18U, 158U, 30U, bg);
-    osd_fill_rect(argb_fb, width, height, bx, 18U, 4U,   30U, S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF));
-    osd_draw_text(argb_fb, width, height, bx + 14U, 26U, 2U, badge, fg);
+    osd_fill_rect(argb_fb, width, height, bx, hud_y, 158U, 30U, bg);
+    osd_fill_rect(argb_fb, width, height, bx, hud_y, 4U,   30U, S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF));
+    osd_draw_text(argb_fb, width, height, bx + 14U, hud_y + 8U, 2U, badge, fg);
 }
 
 void s9_hdr_osd_render_hud_only(uint32_t *argb_fb,
@@ -968,191 +1338,270 @@ void s9_hdr_osd_render_hud_only(uint32_t *argb_fb,
                                 uint32_t *out_dirty_y1) {
     if (!argb_fb || !st || width < 320U || height < 240U) return;
     osd_draw_hud_pill_inner(argb_fb, width, height, st);
-    if (out_dirty_y0) *out_dirty_y0 = 14U;
-    if (out_dirty_y1) *out_dirty_y1 = 88U;
+    if (out_dirty_y0) *out_dirty_y0 = 56U;
+    if (out_dirty_y1) *out_dirty_y1 = 130U;
 }
 
-static size_t str_append_pad3(char *dst, size_t cap, size_t pos, uint32_t v) {
-    char tmp[12];
-    if (v < 1000U) {
-        tmp[0] = (char)('0' + (v / 100U) % 10U);
-        tmp[1] = (char)('0' + (v / 10U) % 10U);
-        tmp[2] = (char)('0' + (v % 10U));
-        tmp[3] = '\0';
-        return str_append(dst, cap, pos, tmp);
-    }
-    return str_append_u32(dst, cap, pos, v);
-}
-
-static size_t str_append_trunc(char *dst, size_t cap, size_t pos, const char *src, size_t max_chars) {
+/* UTF-8 boundary-safe width-aware truncator: max_cols is in ASCII-char units (CJK = 1.5 -> 2 units) */
+static size_t str_append_trunc(char *dst, size_t cap, size_t pos, const char *src, size_t max_cols) {
     if (!dst || !src || cap == 0U || pos + 1U >= cap) return pos;
-    size_t written = 0U;
-    while (*src && written < max_chars && pos + 1U < cap) {
-        dst[pos++] = *src++;
-        written++;
+    size_t cols = 0U;
+    const uint8_t *p = (const uint8_t *)src;
+    while (*p != 0U) {
+        size_t clen = 1U;
+        size_t cwidth = 1U;
+        if ((*p & 0x80U) == 0U) {
+            clen = 1U; cwidth = 1U;
+        } else if ((*p & 0xE0U) == 0xC0U && p[1] != 0U) {
+            clen = 2U; cwidth = 1U;
+        } else if ((*p & 0xF0U) == 0xE0U && p[1] != 0U && p[2] != 0U) {
+            clen = 3U; cwidth = 2U;
+        } else if ((*p & 0xF8U) == 0xF0U && p[1] != 0U && p[2] != 0U && p[3] != 0U) {
+            clen = 4U; cwidth = 2U;
+        } else {
+            p += 1U;
+            continue;
+        }
+        if (cols + cwidth > max_cols || pos + clen >= cap) break;
+        for (size_t i = 0U; i < clen; ++i) dst[pos++] = (char)p[i];
+        cols += cwidth;
+        p += clen;
     }
     dst[pos] = '\0';
     return pos;
 }
 
-static void osd_render_lut_tab(uint32_t *argb_fb,
-                               uint32_t width,
-                               uint32_t height,
-                               const s9_hdr_menu_state_t *st,
-                               uint32_t px, uint32_t wy, uint32_t pw) {
-    uint32_t count = g_crazy_lut.catalog.count;
-    uint32_t total_rows = count + 1U;
+static void format_leaf_display_name(char *dst, size_t cap, const char *rel_path) {
+    if (!dst || cap == 0U) return;
+    dst[0] = '\0';
+    if (!rel_path) return;
+    const char *leaf = rel_path;
+    for (const char *p = rel_path; *p != '\0'; ++p) {
+        if (*p == '\\' || *p == '/') leaf = p + 1;
+    }
+    size_t len = strlen(leaf);
+    for (size_t i = len; i > 0U; --i) {
+        if (leaf[i - 1U] == '.') {
+            len = i - 1U;
+            break;
+        }
+    }
+    if (len >= cap) len = cap - 1U;
+    memcpy(dst, leaf, len);
+    dst[len] = '\0';
+}
+
+static void osd_render_lut_left_sidebar(uint32_t *argb_fb,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        const s9_hdr_menu_state_t *st) {
+    /*
+     * Large-Font Left Floating Translucent Sidebar (24x24 native CJK + scale=3 ASCII):
+     *   - Left panel: x = 16..440 (w = 424, ~44% width), y = 20..620 (h = 600)
+     *   - Right area: x = 440..960 (w = 520, ~54% full-height screen): 100% transparent 60fps Live View!
+     *   - 8 large, razor-sharp visible rows (48px tall each) + virtual top [★ 收藏] folder.
+     */
+    const uint32_t bx = 16U;
+    const uint32_t bw = 424U;
+    const uint32_t by = 20U;
+    const uint32_t bh = (height > 40U) ? (height - 40U) : height; /* 600 on 960x640 */
+
+    const bool in_fav  = (g_crazy_lut.in_fav_view != 0U);
+    const bool is_root = (!in_fav && g_crazy_lut.dir_depth == 0U);
+    const uint32_t count = in_fav ? (uint32_t)g_crazy_lut.fav_count : g_crazy_lut.catalog.count;
+    const uint32_t total_rows = lut_browser_total_rows();
     const s9_crazy_lut_channel_t *ch = &g_crazy_lut.ch[0];
 
-    /* Header title + [cur/total] counter */
-    osd_draw_text(argb_fb, width, height, px + 20U, wy + 16U, 2U,
-                  "CRAZY LUTs 1024  (SD:\\LUTS)",
-                  S9_OSD_RGBA(0xFF, 0xFF, 0xFF, 0xFF));
+    /* LUMIX amber top accent bar (4px) + sleek translucent obsidian glass body */
+    osd_fill_rect(argb_fb, width, height, bx, by, bw, 4U, S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF));
+    osd_fill_rect(argb_fb, width, height, bx, by + 4U, bw, bh - 4U, S9_OSD_RGBA(0x0E, 0x11, 0x17, 0xB6));
+
+    /* Header line 1 (y = by + 12, scale=3 / 24px CJK): Breadcrumb + [cur/tot] */
+    {
+        char hdr[64];
+        size_t hp = 0U;
+        hdr[0] = '\0';
+        if (in_fav) {
+            (void)str_append(hdr, sizeof(hdr), hp, "★ 收藏夹");
+        } else {
+            hp = str_append(hdr, sizeof(hdr), hp, "LUTS");
+            if (g_crazy_lut.cur_dir[0] != '\0') {
+                hp = str_append(hdr, sizeof(hdr), hp, "/");
+                (void)str_append_trunc(hdr, sizeof(hdr), hp, g_crazy_lut.cur_dir, 10U);
+                for (size_t k = 0U; hdr[k] != '\0'; ++k) {
+                    if (hdr[k] == '\\') hdr[k] = '/';
+                }
+            }
+        }
+        osd_draw_text(argb_fb, width, height, bx + 14U, by + 14U, 3U, hdr,
+                      in_fav ? S9_OSD_RGBA(0xFF, 0xD1, 0x66, 0xFF)
+                             : S9_OSD_RGBA(0xFF, 0xFF, 0xFF, 0xFF));
+    }
     {
         char cnt_str[24];
         size_t cp = 0U;
         cnt_str[0] = '\0';
+        uint32_t disp_cur = 0U;
+        if (total_rows > 0U) {
+            if (is_root) {
+                disp_cur = (st->lut_cursor >= 2U) ? ((uint32_t)st->lut_cursor - 1U) : 0U;
+            } else {
+                disp_cur = (uint32_t)st->lut_cursor + 1U;
+            }
+        }
         cp = str_append(cnt_str, sizeof(cnt_str), cp, "[");
-        cp = str_append_pad3(cnt_str, sizeof(cnt_str), cp, (uint32_t)st->lut_cursor);
+        cp = str_append_u32(cnt_str, sizeof(cnt_str), cp, disp_cur);
         cp = str_append(cnt_str, sizeof(cnt_str), cp, "/");
-        cp = str_append_pad3(cnt_str, sizeof(cnt_str), cp, count);
+        cp = str_append_u32(cnt_str, sizeof(cnt_str), cp, count);
         (void)str_append(cnt_str, sizeof(cnt_str), cp, "]");
-        osd_draw_text(argb_fb, width, height, px + pw - 156U, wy + 16U, 2U, cnt_str,
+        osd_draw_text(argb_fb, width, height, bx + bw - 118U, by + 18U, 2U, cnt_str,
                       S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF));
     }
-    osd_fill_rect(argb_fb, width, height, px + 16U, wy + 42U, pw - 32U, 2U,
-                  S9_OSD_RGBA(0x2B, 0x30, 0x3B, 0xFF));
 
-    /* Clean Single-LUT Active Slot & Name status strip */
-    const uint32_t sy = wy + 48U;
-    osd_fill_rect(argb_fb, width, height, px + 16U, sy, pw - 38U, 34U,
-                  S9_OSD_RGBA(0x1E, 0x24, 0x30, 0xF0));
+    /* Header line 2 (y = by + 48): Live preview / favorite toast strip */
+    osd_fill_rect(argb_fb, width, height, bx + 10U, by + 46U, bw - 20U, 28U,
+                  S9_OSD_RGBA(0x18, 0x1E, 0x29, 0xCC));
     {
-        char slot_str[28];
+        char stat_str[64];
         size_t sp = 0U;
-        slot_str[0] = '\0';
-        sp = str_append(slot_str, sizeof(slot_str), sp, "槽位 #");
-        (void)str_append_u32(slot_str, sizeof(slot_str), sp,
-                             (uint32_t)s9_crazy_lut_effective_slot(&g_crazy_lut, 0U));
-        osd_fill_rect(argb_fb, width, height, px + 22U, sy + 5U, 108U, 24U,
-                      S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF));
-        osd_draw_text(argb_fb, width, height, px + 30U, sy + 10U, 2U, slot_str,
-                      S9_OSD_RGBA(0x10, 0x12, 0x14, 0xFF));
-    }
-
-    {
-        char act_str[56];
-        size_t ap = 0U;
-        act_str[0] = '\0';
-        if (ch->active && ch->active_title[0] != '\0') {
-            ap = str_append(act_str, sizeof(act_str), ap, "-> ");
-            (void)str_append_trunc(act_str, sizeof(act_str), ap, ch->active_title, 28U);
-            osd_draw_text(argb_fb, width, height, px + 144U, sy + 10U, 2U, act_str,
-                          S9_OSD_RGBA(0x5C, 0xE0, 0x92, 0xFF));
+        stat_str[0] = '\0';
+        uint32_t stat_col = S9_OSD_RGBA(0x5C, 0xE0, 0x92, 0xFF);
+        if (st->lut_status == 1U) {
+            (void)str_append(stat_str, sizeof(stat_str), sp, "加载预览...");
+            stat_col = S9_OSD_RGBA(0xFF, 0xD1, 0x66, 0xFF);
+        } else if (st->lut_status == 3U) {
+            (void)str_append(stat_str, sizeof(stat_str), sp, "读取失败");
+            stat_col = S9_OSD_RGBA(0xFF, 0x6B, 0x6B, 0xFF);
+        } else if (st->lut_status == 4U) {
+            (void)str_append(stat_str, sizeof(stat_str), sp, "★ 已加入收藏夹");
+            stat_col = S9_OSD_RGBA(0xFF, 0xD1, 0x66, 0xFF);
+        } else if (st->lut_status == 5U) {
+            (void)str_append(stat_str, sizeof(stat_str), sp, "已移出收藏夹");
+            stat_col = S9_OSD_RGBA(0xFF, 0xA9, 0x4D, 0xFF);
+        } else if (g_crazy_lut.isp_sync_ok == 2U) {
+            (void)str_append(stat_str, sizeof(stat_str), sp, "请开启实时LUT");
+            stat_col = S9_OSD_RGBA(0xFF, 0xA9, 0x4D, 0xFF);
+        } else if (ch->active && ch->active_title[0] != '\0') {
+            sp = str_append(stat_str, sizeof(stat_str), sp, "预览: ");
+            (void)str_append_trunc(stat_str, sizeof(stat_str), sp, ch->active_title, 22U);
         } else {
-            osd_draw_text(argb_fb, width, height, px + 144U, sy + 10U, 2U, "-> 原厂 LUT",
-                          S9_OSD_RGBA(0x88, 0x92, 0xA2, 0xFF));
+            (void)str_append(stat_str, sizeof(stat_str), sp, "当前: 原厂LUT");
+            stat_col = S9_OSD_RGBA(0xA0, 0xAA, 0xBA, 0xFF);
+        }
+        osd_draw_text(argb_fb, width, height, bx + 16U, by + 53U, 2U, stat_str, stat_col);
+    }
+
+    osd_fill_rect(argb_fb, width, height, bx + 10U, by + 79U, bw - 20U, 1U,
+                  S9_OSD_RGBA(0x30, 0x37, 0x45, 0xEE));
+
+    /* 8 large visible rows (y = by + 86 + vis * 54, each 48px tall -> 432px) */
+    const uint32_t list_y = by + 86U;
+    if (total_rows == 0U) {
+        osd_draw_text(argb_fb, width, height, bx + 20U, list_y + 44U, 3U,
+                      in_fav ? "暂无收藏" : (is_root ? "无 LUT 文件" : "空目录"),
+                      S9_OSD_RGBA(0xFF, 0xD1, 0x66, 0xFF));
+        osd_draw_text(argb_fb, width, height, bx + 20U, list_y + 88U, 2U,
+                      in_fav ? "在LUT上长按SET或按Q收藏" : "按左键返回上级",
+                      S9_OSD_RGBA(0xB4, 0xBE, 0xCE, 0xFF));
+    } else {
+        uint32_t scroll = (uint32_t)st->lut_scroll;
+        for (uint32_t vis = 0U; vis < S9_LUT_VISIBLE_ROWS; ++vis) {
+            uint32_t row = scroll + vis;
+            if (row >= total_rows) break;
+            uint32_t ry = list_y + vis * 54U;
+            bool sel = (st->lut_cursor == row);
+
+            bool is_fav_dir = lut_browser_row_is_fav_folder(row);
+            bool is_off_row = lut_browser_row_is_off(row);
+            int32_t ent_idx = lut_browser_row_to_entry_idx(row);
+            const s9_lut_entry_t *ent = (!in_fav && ent_idx >= 0 &&
+                                         (uint32_t)ent_idx < g_crazy_lut.catalog.count &&
+                                         g_crazy_lut.catalog.entries)
+                                        ? &g_crazy_lut.catalog.entries[ent_idx]
+                                        : NULL;
+            bool is_dir = (ent != NULL && (ent->flags & S9_LUT_FLAG_DIR) != 0U);
+            bool is_fav_item = in_fav || (ent != NULL && s9_crazy_lut_entry_is_fav(&g_crazy_lut, ent));
+            bool is_active_row = false;
+            if (is_off_row) {
+                is_active_row = (!ch->active);
+            } else if (in_fav && g_crazy_lut.fav_paths && row < g_crazy_lut.fav_count) {
+                is_active_row = (ch->active != 0U && lut_str_eq_nocase(ch->active_rel_path, g_crazy_lut.fav_paths[row]));
+            } else if (ent != NULL && !is_dir) {
+                is_active_row = s9_crazy_lut_entry_is_active(&g_crazy_lut, 0U, ent);
+            }
+
+            uint32_t row_bg = sel ? S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xF2)
+                                  : (is_fav_dir ? S9_OSD_RGBA(0x28, 0x22, 0x14, 0xB8)
+                                                : S9_OSD_RGBA(0x18, 0x1D, 0x26, 0x96));
+            uint32_t lbl_fg = sel ? S9_OSD_RGBA(0x0E, 0x11, 0x17, 0xFF)
+                                  : ((is_fav_dir || is_dir) ? S9_OSD_RGBA(0xFF, 0xD1, 0x66, 0xFF)
+                                                            : (is_active_row ? S9_OSD_RGBA(0x5C, 0xE0, 0x92, 0xFF)
+                                                                             : S9_OSD_RGBA(0xF2, 0xF6, 0xFA, 0xFF)));
+            uint32_t tag_fg = sel ? S9_OSD_RGBA(0x0E, 0x11, 0x17, 0xFF)
+                                  : ((is_fav_dir || is_dir || is_fav_item) ? S9_OSD_RGBA(0xFF, 0xCC, 0x33, 0xFF)
+                                                                           : S9_OSD_RGBA(0x5C, 0xE0, 0x92, 0xFF));
+
+            osd_fill_rect(argb_fb, width, height, bx + 10U, ry, bw - 28U, 48U, row_bg);
+
+            char line[96];
+            size_t lp = 0U;
+            line[0] = '\0';
+            if (is_fav_dir) {
+                lp = str_append(line, sizeof(line), lp, "★ 收藏 (");
+                lp = str_append_u32(line, sizeof(line), lp, (uint32_t)g_crazy_lut.fav_count);
+                (void)str_append(line, sizeof(line), lp, ")");
+            } else if (is_off_row) {
+                (void)str_append(line, sizeof(line), lp, "关闭 (原厂)");
+            } else if (in_fav && g_crazy_lut.fav_paths && row < g_crazy_lut.fav_count) {
+                char leaf[64];
+                format_leaf_display_name(leaf, sizeof(leaf), g_crazy_lut.fav_paths[row]);
+                (void)str_append_trunc(line, sizeof(line), lp, leaf, 18U);
+            } else if (is_dir) {
+                (void)str_append_trunc(line, sizeof(line), lp, ent->rel_path, 18U);
+            } else if (ent != NULL) {
+                const char *name = (ent->title[0] != '\0') ? ent->title : ent->rel_path;
+                (void)str_append_trunc(line, sizeof(line), lp, name, 18U);
+            }
+            osd_draw_text(argb_fb, width, height, bx + 20U, ry + 14U, 3U, line, lbl_fg);
+
+            if (is_fav_dir || is_dir) {
+                osd_draw_text(argb_fb, width, height, bx + bw - 48U, ry + 14U, 3U, ">", tag_fg);
+            } else if (is_fav_item) {
+                osd_draw_text(argb_fb, width, height, bx + bw - 48U, ry + 14U, 3U, "★", tag_fg);
+            } else if (is_active_row) {
+                osd_draw_text(argb_fb, width, height, bx + bw - 48U, ry + 14U, 3U, "*", tag_fg);
+            }
         }
     }
 
-    osd_draw_text(argb_fb, width, height, px + pw - 96U, sy + 10U, 2U,
-                  (g_crazy_lut.hooks_installed & 0x03U) ? "[RAM]" : "[OFF]",
-                  (g_crazy_lut.hooks_installed & 0x03U) ? S9_OSD_RGBA(0x5C, 0xE0, 0x92, 0xFF)
-                                                        : S9_OSD_RGBA(0x88, 0x92, 0xA2, 0xFF));
-
-    /* 7 scrollable LUT rows: Row 0 = OFF (stock), Row 1..N = SD:\LUTS files */
-    uint32_t scroll = (uint32_t)st->lut_scroll;
-    for (uint32_t vis = 0U; vis < S9_LUT_VISIBLE_ROWS; ++vis) {
-        uint32_t row = scroll + vis;
-        if (row >= total_rows) break;
-        uint32_t ry = wy + 88U + vis * 42U;
-        bool sel = (!st->tab_focus && st->lut_cursor == row);
-        bool is_active_row = (row == 0U)
-                             ? (!ch->active)
-                             : (ch->active && ch->catalog_idx == (int32_t)(row - 1U));
-
-        uint32_t row_bg = sel ? S9_OSD_RGBA(0xE5, 0x9E, 0x00, 0xF2)
-                              : S9_OSD_RGBA(0x1C, 0x20, 0x29, 0xB8);
-        uint32_t lbl_fg = sel ? S9_OSD_RGBA(0x10, 0x12, 0x14, 0xFF)
-                              : (is_active_row ? S9_OSD_RGBA(0x5C, 0xE0, 0x92, 0xFF)
-                                               : S9_OSD_RGBA(0xEA, 0xEF, 0xF5, 0xFF));
-        uint32_t tag_fg = sel ? S9_OSD_RGBA(0x10, 0x12, 0x14, 0xFF)
-                              : S9_OSD_RGBA(0x5C, 0xE0, 0x92, 0xFF);
-
-        osd_fill_rect(argb_fb, width, height, px + 16U, ry, pw - 38U, 38U, row_bg);
-        if (sel) {
-            osd_draw_text(argb_fb, width, height, px + 26U, ry + 12U, 2U, ">", lbl_fg);
-        }
-
-        char line[72];
-        size_t lp = 0U;
-        line[0] = '\0';
-        lp = str_append(line, sizeof(line), lp, "[");
-        lp = str_append_pad3(line, sizeof(line), lp, row);
-        lp = str_append(line, sizeof(line), lp, "] ");
-        if (row == 0U) {
-            (void)str_append(line, sizeof(line), lp, "关闭 (恢复原厂 LUT)");
-        } else if (g_crazy_lut.catalog.entries != NULL) {
-            const s9_lut_entry_t *ent = &g_crazy_lut.catalog.entries[row - 1U];
-            const char *name = (ent->title[0] != '\0') ? ent->title : ent->rel_path;
-            (void)str_append_trunc(line, sizeof(line), lp, name, 38U);
-        }
-        osd_draw_text(argb_fb, width, height, px + 46U, ry + 12U, 2U, line, lbl_fg);
-
-        if (is_active_row) {
-            osd_draw_text(argb_fb, width, height, px + pw - 108U, ry + 12U, 2U,
-                          (row == 0U) ? "[原厂]" : "[已开启]", tag_fg);
-        }
-    }
-
-    /* Proportional right-edge scrollbar */
-    const uint32_t sb_y = wy + 88U;
-    const uint32_t sb_h = 290U;
-    osd_fill_rect(argb_fb, width, height, px + pw - 14U, sb_y, 4U, sb_h,
-                  S9_OSD_RGBA(0x28, 0x2E, 0x3A, 0xFF));
+    /* Proportional right-edge scrollbar alongside the 8 visible rows */
+    const uint32_t sb_y = list_y;
+    const uint32_t sb_h = 426U;
+    osd_fill_rect(argb_fb, width, height, bx + bw - 12U, sb_y, 4U, sb_h,
+                  S9_OSD_RGBA(0x2A, 0x31, 0x3E, 0xDD));
     uint32_t thumb_h = sb_h;
     uint32_t thumb_y = sb_y;
     if (total_rows > S9_LUT_VISIBLE_ROWS) {
         thumb_h = (sb_h * S9_LUT_VISIBLE_ROWS) / total_rows;
-        if (thumb_h < 24U) thumb_h = 24U;
+        if (thumb_h < 30U) thumb_h = 30U;
         uint32_t max_scroll = total_rows - S9_LUT_VISIBLE_ROWS;
-        thumb_y = sb_y + ((sb_h - thumb_h) * scroll) / max_scroll;
+        thumb_y = sb_y + ((sb_h - thumb_h) * (uint32_t)st->lut_scroll) / max_scroll;
     }
-    osd_fill_rect(argb_fb, width, height, px + pw - 14U, thumb_y, 4U, thumb_h,
+    osd_fill_rect(argb_fb, width, height, bx + bw - 12U, thumb_y, 4U, thumb_h,
                   S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF));
 
-    /* Bottom status & key guide footer */
-    const uint32_t fy = wy + 394U;
-    osd_fill_rect(argb_fb, width, height, px + 16U, fy, pw - 32U, 66U,
-                  S9_OSD_RGBA(0x19, 0x1D, 0x26, 0xF4));
-    osd_fill_rect(argb_fb, width, height, px + 16U, fy, pw - 32U, 2U,
-                  S9_OSD_RGBA(0x3A, 0x41, 0x50, 0xFF));
-
-    const char *hint = "按左键切回 HDR / LUT 菜单  |  0 NAND";
-    uint32_t hint_fg = S9_OSD_RGBA(0xFF, 0xD1, 0x66, 0xFF);
-    if (count == 0U) {
-        hint = "SD:\\LUTS: 0 文件 (.cube/.vlt)  按 SET 重扫";
-        hint_fg = S9_OSD_RGBA(0xFF, 0xA9, 0x4D, 0xFF);
-    } else if (st->lut_status == 1U) {
-        hint = "LOADING LUT -> RAM...";
-    } else if (st->lut_status == 2U) {
-        if (g_crazy_lut.isp_sync_ok == 2U) {
-            hint = "请先开启相机 REAL TIME LUT (照片格调)";
-            hint_fg = S9_OSD_RGBA(0xFF, 0xA9, 0x4D, 0xFF);
-        } else {
-            hint = "OK: RAM LUT 已开启 (0 NAND)";
-            hint_fg = S9_OSD_RGBA(0x5C, 0xE0, 0x92, 0xFF);
-        }
-    } else if (st->lut_status == 3U) {
-        hint = "失败: 请检查 .cube / .vlt 文件";
-        hint_fg = S9_OSD_RGBA(0xFF, 0x6B, 0x6B, 0xFF);
-    }
-
-    osd_draw_text(argb_fb, width, height, px + 28U, fy + 12U, 2U, hint, hint_fg);
-    osd_draw_text(argb_fb, width, height, px + 28U, fy + 38U, 2U,
-                  st->tab_focus ? "上下:切菜单  右/SET:选择  返回:退出"
-                                : "左:切菜单  上下:选择  右/拨轮:+/-10  SET:确认  返回:退出",
-                  S9_OSD_RGBA(0x9A, 0xA3, 0xB2, 0xFF));
+    /* Compact 2-line footer key guide inside sidebar */
+    const uint32_t fy = by + bh - 70U;
+    osd_fill_rect(argb_fb, width, height, bx + 10U, fy, bw - 20U, 1U,
+                  S9_OSD_RGBA(0x30, 0x37, 0x45, 0xEE));
+    osd_draw_text(argb_fb, width, height, bx + 12U, fy + 10U, 2U,
+                  in_fav ? "上下:预览  左:返回  长按SET/Q:移出收藏"
+                         : (is_root ? "上下:预览  右:进目录  长按SET/Q:收藏"
+                                    : "上下:预览  左:上级  长按SET/Q:收藏"),
+                  S9_OSD_RGBA(0xD8, 0xE0, 0xEC, 0xFF));
+    osd_draw_text(argb_fb, width, height, bx + 12U, fy + 38U, 2U,
+                  "LUT:回原厂微调  SET:确认  返回:取消",
+                  S9_OSD_RGBA(0xFF, 0xD1, 0x66, 0xFF));
 }
 
 void s9_hdr_osd_render(uint32_t *argb_fb,
@@ -1161,13 +1610,19 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
                        const s9_hdr_menu_state_t *st) {
     if (!argb_fb || !st || width < 320U || height < 240U) return;
 
-    /* Clear Layer 0 to fully transparent (alpha = 0x00 passes Live View through) */
+    /* Clear Layer 0 to fully transparent (alpha = 0x00 passes 60fps Live View through) */
     memset(argb_fb, 0, (size_t)width * (size_t)height * sizeof(uint32_t));
 
     /* 1) Live-view top-right HUD (split RW2 HDR + JPG HDR progress bars when fusing) */
     osd_draw_hud_pill_inner(argb_fb, width, height, st);
 
     if (!st->menu_open) return;
+
+    /* Independent LUT Left Floating Sidebar — leaves right 58% full-height Live View 100% open! */
+    if (st->active_tab == (uint8_t)S9_MENU_TAB_LUT) {
+        osd_render_lut_left_sidebar(argb_fb, width, height, st);
+        return;
+    }
 
     /*
      * 2) LUMIX S5M2 / G100D Shooting Menu > HDR Panel
@@ -1179,17 +1634,14 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
     const uint32_t px = wx + rail_w;
     const uint32_t pw = ww - rail_w;
 
-    /* Left category tab rail + right menu body (LUT tab uses lighter alpha so Live View color shines through!) */
-    uint8_t panel_a = (st->active_tab == (uint8_t)S9_MENU_TAB_LUT) ? 0xC4U : 0xEEU;
-    osd_fill_rect(argb_fb, width, height, wx, wy + 6U, rail_w, wh - 6U, S9_OSD_RGBA(0x18, 0x1B, 0x22, panel_a));
-    osd_fill_rect(argb_fb, width, height, px, wy + 6U, pw,     wh - 6U, S9_OSD_RGBA(0x12, 0x15, 0x1B, panel_a));
+    osd_fill_rect(argb_fb, width, height, wx, wy + 6U, rail_w, wh - 6U, S9_OSD_RGBA(0x18, 0x1B, 0x22, 0xEE));
+    osd_fill_rect(argb_fb, width, height, px, wy + 6U, pw,     wh - 6U, S9_OSD_RGBA(0x12, 0x15, 0x1B, 0xEE));
     osd_fill_rect(argb_fb, width, height, px - 1U, wy + 6U, 1U, wh - 6U, S9_OSD_RGBA(0x2E, 0x34, 0x40, 0xFF));
 
     /* LUMIX amber top accent bar (ABGR8888: 0xFF00A9F2) */
     osd_fill_rect(argb_fb, width, height, wx, wy, ww, 6U, S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF));
 
-    /* Left vertical tabs: Tab 0 = HDR (拍照), Tab 1 = Crazy LUTs 1024 (LUT)
-     * When st->tab_focus is true, highlight the active left tab with a crisp LUMIX amber cursor! */
+    /* Left vertical tabs: Tab 0 = HDR (拍照), Tab 1 = Crazy LUTs 1024 (LUT) */
     static const char *const tab_names[4] = {"拍照", "LUT", "设置", "我的"};
     for (uint32_t t = 0U; t < 4U; ++t) {
         uint32_t ty = wy + 18U + t * 54U;
@@ -1199,18 +1651,12 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
         uint32_t tfg = tab_sel ? S9_OSD_RGBA(0xFF, 0xFF, 0xFF, 0xFF)
                                : S9_OSD_RGBA(0x78, 0x80, 0x8E, 0xFF);
         if (tab_sel && st->tab_focus) {
-            /* Bright LUMIX amber focus frame around active left tab */
             osd_fill_rect(argb_fb, width, height, wx + 4U, ty - 4U, rail_w - 8U, 50U,
                           S9_OSD_RGBA(0xF2, 0xA9, 0x00, 0xFF));
         }
         osd_fill_rect(argb_fb, width, height, wx + 8U, ty, rail_w - 16U, 42U, tbg);
         osd_draw_text(argb_fb, width, height, (t == 1U) ? (wx + 14U) : (wx + 13U),
                       ty + 14U, 2U, tab_names[t], tfg);
-    }
-
-    if (st->active_tab == (uint8_t)S9_MENU_TAB_LUT) {
-        osd_render_lut_tab(argb_fb, width, height, st, px, wy, pw);
-        return;
     }
 
     /* Header title + page indicator + live DCF counter */
@@ -1249,8 +1695,7 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
         "菜单唤醒按键",
         "极速合成",
         "Ultra HDR",
-        "立即合成最近3张 [测试]",
-        "机内 1024 LUT 选择"
+        "立即合成最近3张 [测试]"
     };
     static const char *const mode_vals[3]  = {"关闭", "自动", "开启"};
     static const char *const ev_vals[4]    = {"自动识别", "+/-1 EV", "+/-2 EV", "+/-3 EV"};
@@ -1266,15 +1711,6 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
         else                                aeb_val = "未校准(点SET)";
     }
 
-    char lut_entry_val[32];
-    {
-        size_t lp = 0U;
-        lut_entry_val[0] = '\0';
-        lp = str_append(lut_entry_val, sizeof(lut_entry_val), lp, "[");
-        lp = str_append_u32(lut_entry_val, sizeof(lut_entry_val), lp, g_crazy_lut.catalog.count);
-        (void)str_append(lut_entry_val, sizeof(lut_entry_val), lp, " LUT] 按SET>");
-    }
-
     const char *vals[S9_HDR_MENU_ITEM_COUNT];
     vals[0] = mode_vals[st->cfg.mode % 3U];
     vals[1] = ev_vals[st->cfg.ev_step % 4U];
@@ -1286,9 +1722,8 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
     vals[7] = degh_vals[st->cfg.deghost_level % 3U];
     vals[8] = wake_vals[st->cfg.wake_key % 3U];
     vals[9] = st->cfg.fast_fuse ? "开启" : "关闭";
-    vals[10] = st->cfg.ultra_hdr ? "开启" : "关闭";
+    vals[10] = degh_vals[st->cfg.ultra_hdr % 3U]; /* 关闭 / 标准 / 强力 */
     vals[11] = (st->busy == S9_HDR_FUSING) ? "正在合成中..." : "[按 SET 立即合成]";
-    vals[12] = lut_entry_val;
 
     bool hdr_enabled = (st->cfg.mode != S9_HDR_MODE_OFF);
 
@@ -1417,8 +1852,10 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
             (void)str_append(hint, sizeof(hint), hp, "标准核心: 完整局部融合与精配准, 无画质妥协");
         }
     } else if (st->cursor == 10U) {
-        if (st->cfg.ultra_hdr) {
-            (void)str_append(hint, sizeof(hint), hp, "Ultra HDR: 写入ISO增益图, 支持HDR屏高亮显示");
+        if (st->cfg.ultra_hdr >= 2U) {
+            (void)str_append(hint, sizeof(hint), hp, "强力Ultra HDR: 3.2EV高光澎湃激发(适合小红书HDR)");
+        } else if (st->cfg.ultra_hdr == 1U) {
+            (void)str_append(hint, sizeof(hint), hp, "标准Ultra HDR: 2.5EV通透高光激发, 兼容安卓HDR屏");
         } else {
             (void)str_append(hint, sizeof(hint), hp, "关闭: 输出标准SDR JPG, 兼容所有设备");
         }
@@ -1431,15 +1868,12 @@ void s9_hdr_osd_render(uint32_t *argb_fb,
         } else {
             (void)str_append(hint, sizeof(hint), hp, "按 SET 立即合成卡上最近拍摄的 3 张照片");
         }
-    } else if (st->cursor == 12U) {
-        (void)str_append(hint, sizeof(hint), hp, "SD:\\LUTS 实时加载 (0 NAND), 按 SET 选择 LUT");
     } else {
         (void)str_append(hint, sizeof(hint), hp, "双核NEON加速 + 陀螺仪/边缘精配准手持防抖");
     }
 
     osd_draw_text(argb_fb, width, height, px + 28U, fy + 12U, 2U, hint, hint_fg);
     osd_draw_text(argb_fb, width, height, px + 28U, fy + 38U, 2U,
-                  st->tab_focus ? "上下:切菜单  右/SET:选择  返回:退出"
-                                : "左:切菜单  上下:选择  右/拨轮:调节  SET:确认  返回:退出",
+                  "上下:选择  左右/拨轮:调节  SET:确认  返回:退出",
                   S9_OSD_RGBA(0x9A, 0xA3, 0xB2, 0xFF));
 }
