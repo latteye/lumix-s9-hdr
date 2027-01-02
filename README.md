@@ -2,16 +2,16 @@
 
 **简体中文** | **[English Documentation (`README_EN.md`)](./README_EN.md)** | **[🔬 `v0.2.0` 性能优化与算法深度解析](./docs/v0.2.0-optimization-deep-dive.md)** | **[📝 更新日志 (`CHANGELOG.md`)](./CHANGELOG.md)** | **[📦 前往 Releases 下载上机压缩包](https://github.com/latteye/lumix-s9-hdr/releases)**
 
-面向 **Panasonic LUMIX DC-S9（型号 `MC8259`，固件 `Ver. 2.1` / `FW 0210`）** 的机内多帧 HDR 合成（原生 14-bit V8 `.RW2` + 套实时 LUT `.JPG`）、**Crazy LUTs 1024（SD 卡 1024 格实时 3D LUT 热切换）** 与真 14-Bit RAW 增强插件（当前版本：**`v0.3.0`**）。
+面向 **Panasonic LUMIX DC-S9（型号 `MC8259`，固件 `Ver. 2.1` / `FW 0210`）** 的机内多帧 HDR 合成（原生 14-bit V8 `.RW2` + 套实时 LUT `.JPG` + 全平台 Ultra HDR）、**Crazy LUTs 1024（SD 卡 1024 格实时取景 3D LUT 热切换）** 与真 14-Bit RAW 增强插件（当前版本：**`v0.3.2`**）。
 
-> **📦 快速下载（普通用户无需编译源码）**：请直接前往本仓库 **[GitHub Releases 页面](https://github.com/latteye/lumix-s9-hdr/releases)** 下载最新发布压缩包 **`lumix-s9-hdr-v0.3.0-fw0210.zip`**，解压后将其中的文件放入 SD 卡根目录即可（请先阅读下方免责声明与安装步骤）。
+> **📦 快速下载（普通用户无需编译源码）**：请直接前往本仓库 **[GitHub Releases 页面](https://github.com/latteye/lumix-s9-hdr/releases)** 下载最新发布压缩包 **`lumix-s9-hdr-v0.3.2-fw0210.zip`**，解压后将其中的文件放入 SD 卡根目录即可（请先阅读下方免责声明与安装步骤）。
 
 ---
 
 > [!CAUTION]
 > ### ⚠️ 重要风险提示与免责声明（使用前必读）
 >
-> 1. **早期开发阶段（Experimental `v0.3.0`）**：本项目仍处于**早期活跃开发与测试阶段**，虽已完成多轮实机验证，仍可能存在未知的软件缺陷或边界兼容性问题。
+> 1. **早期开发阶段（Experimental `v0.3.2`）**：本项目仍处于**早期活跃开发与测试阶段**，虽已完成多轮实机验证，仍可能存在未知的软件缺陷或边界兼容性问题。
 > 2. **严格的机型与固件限制**：本固件包**仅限松下 Panasonic LUMIX DC-S9（`MC8259`）且系统固件严格为 `Ver. 2.1`（内部版本号 `FW 0210`）** 使用。**严禁**在其他任何相机型号或其他固件版本（如 1.x / 2.0 / 未来新固件）上运行（引导程序内置 6 处固件指令锚点校验，不匹配会自动中止，但请勿尝试跨版本混用）。
 > 3. **非官方第三方项目**：本项目为独立开源技术研究项目，与松下电器（Panasonic Corporation）不存在任何关联、授权或背书关系。
 > 4. **完全免责条款**：在相机 RTOS 内存中加载第三方原生代码存在固有风险（包括但不限于死机、取景异常、SD 卡拍摄数据损坏、失去官方保修甚至潜在的软硬件故障）。本软件按 **“原样（AS IS）”** 提供，不附带任何明示或暗示的担保。**下载、编译、复制或使用本项目即代表您已知晓并自行承担全部风险，作者与贡献者不对任何直接或间接损失承担责任。**
@@ -29,19 +29,20 @@
 
 ---
 
-## ✨ 核心特性与 `v0.3.0` 重大升级
+## ✨ 核心特性与 `v0.3.2` 重大升级
 
 > 🔬 **硬核性能剖析**：`v0.2.0` 起实机 HDR 合成速度提升近一倍——关于双核 SMP 无锁流水线、AArch64 NEON Q15 Loeffler DCT、V8 `RBIT` 位流反转、逆方差 MLE、单遍双尺度对齐与去鬼影的完整算法实现及学术论文/规范源头，详见 **[`docs/v0.2.0-optimization-deep-dive.md`](./docs/v0.2.0-optimization-deep-dive.md)**。
 
-- **🎨 Crazy LUTs 1024 — SD 卡千格实时 3D LUT 零闪存热切换（`v0.3.0` 重磅新增）**：
-  - **最多 1024 个 LUT 即放即用**：将任意 `.cube` / `.cub` / `.vlt`（支持 `17³ / 33³ / 65³` 网格与自定义 `DOMAIN`，内置四面体插值实时重采样至 DC-S9 原生 `33³`）直接拷入 SD 卡根目录 **`LUTS\`** 文件夹，开机自动扫描识别，彻底突破机身 39 槽位上限。
-  - **100% 纯 RAM 热注入（0 NAND / 0 EEPROM）**：绝不改写机身原厂 LUT 库与任何闪存数据；通过 4 处锚点保护的内存 Hook 与原厂 ISP 热刷新入口，在实时取景与直出 `.JPG` 上秒切色彩，并同步更新松下原生 LUT 菜单与微调界面的显示名称（同步备份前自动还原原厂名，零污染）。
-  - **物理 `LUT` 键短按 / 长按智能分离**：`LUTS\` 目录存在 LUT 文件时自动生效（空目录/无目录时 100% 保持原厂按键行为）——**短按 `LUT`（`< 350ms`）** 单次轻按照常进入松下原生 LUT 菜单（完整保留透明度百分比、对比度、饱和度、颗粒调节与 `Q` 键色彩方案）；**长按 `LUT`（`>= 350ms`）** 或 `删除 + LUT` 呼出 Crazy LUTs 1024 浏览器。
-- **原生中文仿 S5M2 / G100D 双标签拍摄菜单**：机内全中文 `960×640` 高清 OSD 叠加界面，支持左侧竖向标签栏方向键切换 **`拍照`（机内 HDR 合成，12 项）** 与 **`LUT`（Crazy LUTs 1024 浏览器）**，支持十字键/拨轮快速调节、唤醒键 `1 Hz` 自愈与 `A:\S9HDR.CFG` 纯文本配置断电记忆。
-- **双格式机内流式 HDR 合成 + Ultra HDR（`v0.2.0`）**：
+- **🎨 Crazy LUTs 1024 — 实时取景左侧悬浮栏 + 多级目录 + 收藏夹 + 大号中文（`v0.3.2` 全面升级）**：
+  - **60fps 实时取景预览**：长按 `LUT` 呼出偏左半透明大字体侧边栏（右侧全高实时取景），上下滚动 120ms 防抖实时预览色彩；按 `返回` 取消并还原进入前的 LUT；选定后**短按 `LUT`** 直接提交并无缝跳入松下原生 LUT 微调界面（调百分比/颗粒/对比度），连 `SET` 都不用按！
+  - **多级分类目录 + 虚拟 `[★ 收藏]` 夹**：支持 `A:\LUTS\` 下最多 4 级子目录浏览（`►`/`SET` 进入、`◄` 返回上级），根目录顶部常驻 `[★ 收藏]` 虚拟目录，长按 `SET`（`≥450ms`）或短按 `Q` 一键加入/移出 `A:\LUTS\FAVORITE.TXT`。
+  - **大号 `24×24` 全量中文字库（`A:\S9FONT.BIN`）**：内置 20,992 个常用汉字并自动预读 `.cube` 内部 UTF-8 `TITLE` 字段（注意：松下 SD 驱动仅支持英文/日文文件名，目录名与 `.cube` 文件名请使用英文，把中文写在 `.cube` 文件头 `TITLE "徕卡..."` 即可在侧边栏与机身原生菜单完美显示中文！）。
+  - **100% 纯 RAM 热注入（0 NAND / 0 EEPROM）**：最多支持 1,024 个 `.cube` / `.cub` / `.vlt`（`17³ / 33³ / 65³` 实时四面体插值重采样至 `33³`），零竞态备份写保护 Hook 确保绝不污染原厂 LUT 库。
+- **HDR 与 LUT 菜单独立解耦**：`删除 + Q` 专职呼出纯 12 项中文仿 S5M2/G100D **机内 HDR 合成菜单**；长按 `LUT` 专职呼出 **Crazy LUTs 侧边栏**，短按 `LUT` 始终直达松下原生 LUT 菜单。
+- **双格式机内流式 HDR 合成 + 全平台 Ultra HDR（`v0.3.2` 重磅打通 iOS + Android + 小红书）**：
   - **原生 14-bit V8 `.RW2` HDR**：克隆 0 EV 参考帧 EXIF / MakerNote / 白平衡 / 色彩矩阵与预览流，经参考帧锚定去鬼影、反方差 MLE 曝光融合及 `2×2` Bayer 比例保色 $C^1$ 高光滚降后编码为松下原生 V8 无损 `.RW2`，**完美支持机内回放、机内「RAW 处理 → 实时 LUT」以及手机 LUMIX Lab**。
-  - **套实时 LUT `.JPG` 多尺度金字塔 HDR**：基于 Mertens 曝光融合改进的多尺度拉普拉斯金字塔算法，直接融合相机直出的 3 张套 LUT `.JPG`（同步合成 `160×120` EXIF 缩略图、`1440×1080` MPF 双流回看预览与全分辨率主图），也支持关闭 RW2 仅做**纯 JPG HDR**。
-  - **Ultra HDR（GContainer XMP + Gain Map `ISO/IEC 21496-1`，`v0.2.0` 新增，实验性，仅限 Android 查看）**：可在菜单第 11 项开启。在保持 8-bit SDR 主图与实时 LUT 色彩完全兼容的同时，单遍流式生成 `1/8` 分辨率超白高光 Gain Map 并追加至文件末尾（主图保留松下原生 2 项 `APP2 MPF` 以避免触发 DC-S9 Lumix Lab 预览死锁，主图写 `APP1 GContainer XMP`，Gain Map 内部完整包含 `APP1 hdrgm XMP` 与 `APP2 ISO 21496-1`）。已在真机验证 **Lumix Lab 秒出缩略图 + Android 原生 Ultra HDR 高光点亮**；**Apple iOS / macOS 原生相册暂不支持**（因 Apple 要求 `MPF=3` 会导致 DC-S9 Lumix Lab 卡死，详见 [`CHANGELOG.md`](./CHANGELOG.md)）。
+  - **套实时 LUT `.JPG` 多尺度金字塔 HDR**：基于 Mertens 曝光融合改进的多尺度拉普拉斯金字塔算法，直接融合相机直出的 3 张套 LUT `.JPG`（同步合成 `160×120` EXIF 缩略图与全分辨率主图），也支持关闭 RW2 仅做**纯 JPG HDR**。
+  - **全平台 Ultra HDR（`关闭 / 标准 / 强力`，`v0.3.2` 全面升级）**：菜单第 11 项可选 `标准（2.2–2.4 EV）` 或 `强力（2.65 EV）`，采用受光面顺滑透亮 + 真实 `-EV` 物理高光恢复 + $C^1$ 胶片高光肩部防过曝曲线；封装为标准 **2 项 `APP2 MPF`（主图 + Gain Map）+ 双 `ISO/IEC 21496-1 APP2` + `GContainer` / `hdrgm:OplusScale`**，实机验证 **DC-S9 回放 / LUMIX Lab 秒出图零死锁**，且 **iPhone / Mac（iOS 18+）、Android、Chrome 与小红书** 全链路原生激发高光！
 - **极速合成模式（`v0.2.0` 新增）**：可在菜单第 10 项开启。启用后采用定点整数 Mertens 融合、辅助帧跳过色度 AC 与锚帧 MPF 预览直拷，进一步缩短 JPG HDR 耗时（默认关闭，保持最高画质完整金字塔与 MPF 预览融合）。
 - **真机双核 SMP 与全链路提速（`v0.2.0`）**：
   - **真机 2-Core SMP 流水线生效**：通过 `FW 0210` 原生 RTOS 辅助任务调度，同时加速 **JPG（Core 0 解码 ∥ Core 1 融合编码）** 与 **RW2（双核并发解码/融合/编码）**，配合 20.6 MiB DRAM 整图预读（`JPG_PRELOAD`）与无冗余 `file_rename` 事务提交，实测 14-bit `JPG + RW2 + Ultra HDR` 总耗时从 ~40 秒降至 **~24–25 秒**，纯 JPG HDR 仅需 **~5–6 秒**。
@@ -79,20 +80,22 @@
 ### 第三步：前往 Releases 下载压缩包并解压到 SD 卡根目录
 
 1. 准备一张常用 SD 卡（推荐 UHS-II V60 或高速 UHS-I V30 卡，建议先在相机菜单里执行一次「格式化」以生成标准的 `DCIM` 目录）。
-2. 前往本仓库 **[GitHub Releases 页面](https://github.com/latteye/lumix-s9-hdr/releases)**，下载最新正式版 **`lumix-s9-hdr-v0.3.0-fw0210.zip`**。解压压缩包可得到以下打包文件：
+2. 前往本仓库 **[GitHub Releases 页面](https://github.com/latteye/lumix-s9-hdr/releases)**，下载最新正式版 **`lumix-s9-hdr-v0.3.2-fw0210.zip`**。解压压缩包可得到以下打包文件：
    - `S9AUTO.BIN`（引导加载器，约 `1.1 KB`，含 `FNV-1a32` 校验与全 Hook 免拔电池热升级）
-   - `S9HDR.DAT`（HDR + Crazy LUTs 驻留核心载荷，`v0.3.0` 约 `264 KB`，上限 `288 KiB`）
+   - `S9HDR.DAT`（HDR + Crazy LUTs 驻留核心载荷，`v0.3.2` 约 `282 KB`，上限 `288 KiB`）
+   - `S9FONT.BIN`（`24×24` 全量中文字库，约 `1.5 MB`，用于 LUT 侧边栏高清中文 `TITLE` 显示）
    - `S9HDR.CFG`（默认菜单配置文件，纯文本格式，机内修改菜单后会自动更新；**从旧版升级时无需覆盖你已有的 `S9HDR.CFG`**）
-3. 用读卡器连接电脑，将解压出来的 **`S9AUTO.BIN`、`S9HDR.DAT`、`S9HDR.CFG`** 直接复制到 **SD 卡最外层的根目录**（注意不要连同外层文件夹一起拷入，也不要放进 `DCIM` 里）；如需使用 **Crazy LUTs 1024**，在根目录新建 **`LUTS\`** 文件夹并将 `.cube` / `.cub` / `.vlt` 文件放入其中即可：
+3. 用读卡器连接电脑，将解压出来的 **`S9AUTO.BIN`、`S9HDR.DAT`、`S9FONT.BIN`、`S9HDR.CFG`** 直接复制到 **SD 卡最外层的根目录**（注意不要连同外层文件夹一起拷入，也不要放进 `DCIM` 里）；如需使用 **Crazy LUTs 1024**，在根目录新建 **`LUTS\`** 文件夹（支持英文分类子目录）并将 `.cube` / `.cub` / `.vlt` 文件放入其中即可：
 
 ```text
 SD 卡根目录 (例如 H:\)
 ├── S9AUTO.BIN      <-- 必须放在根目录！（如卡内原有 latent-venus 的同名文件，请先备份原文件再覆盖）
 ├── S9HDR.DAT       <-- 必须放在根目录！
+├── S9FONT.BIN      <-- 24×24 中文字库（放在根目录即可支持侧边栏高清中文标题）
 ├── S9HDR.CFG       <-- 默认菜单配置文件（机内调整设置后会自动保存覆盖）
 ├── S9HDR.TXT       <-- （自动生成）HDR 运行状态与合成耗时诊断日志
 ├── S9LUT.TXT       <-- （自动生成）Crazy LUTs 扫描与热注入状态日志
-├── LUTS\           <-- （可选）放入最多 1024 个 .cube / .cub / .vlt 自动激活 Crazy LUTs
+├── LUTS\           <-- （可选）放入最多 1024 个 .cube / .cub / .vlt（支持多级英文子目录与 FAVORITE.TXT）
 └── DCIM\
     └── 100_PANA\   <-- 相机正常存放照片的目录
 ```
@@ -152,7 +155,7 @@ SD 卡根目录 (例如 H:\)
 | `[1/2]` | **运动去鬼影** | `关闭` / **`标准`** / `强力` | JPEG 利用可用的相机缩略图估计曝光差异，在运动区域回退到参考帧并羽化边界；无可用缩略图的大图仍使用色度检测。RAW 按噪声和曝光差异排除不可信的样本。强力模式可能牺牲运动区域的降噪和动态范围。 |
 | `[2/2]` | **菜单唤醒按键** | `删除` / **`删除+Q`** / `Q` | 自定义在实时取景下呼出本 HDR 菜单的快捷键（默认 `删除+Q`，零单键冲突）。 |
 | `[2/2]` | **极速合成**（`v0.2.0`） | **`关闭`** / `开启` | 启用定点快速融合、跳过辅助帧色度 AC 并直拷参考帧 MPF 预览，缩短 JPG 合成耗时（默认关闭以保持最高画质）。 |
-| `[2/2]` | **Ultra HDR**（`v0.2.0`） | **`关闭`** / `开启` | 在保留完整 SDR 兼容与实时 LUT 的前提下，嵌入 `GContainer XMP` + Gain Map（仅支持在 Android 上以 Ultra HDR 点亮高光；iOS/macOS 暂不支持，详见 FAQ Q3）。 |
+| `[2/2]` | **Ultra HDR**（`v0.3.2`） | **`关闭`** / `标准` / `强力` | 嵌入标准 2 图 `APP2 MPF` + 双 `ISO/IEC 21496-1` + `GContainer`/`OplusScale` 增益图，支持 **iPhone / Mac / Android / 小红书** 全平台原生点亮高光且 **LUMIX Lab** 零死锁（含柔和高光肩部防过曝）。 |
 | `[2/2]` | **立即合成最近3张 [测试]** | 按 `MENU/SET` 触发 | 手动将当前文件夹内最近拍摄的 3 张照片立即合并为一张 HDR（调试/测试用）。 |
 
 ---
@@ -168,8 +171,8 @@ SD 卡根目录 (例如 H:\)
 - **Q2：拍完照没有自动合成？**
   1. 请先按 `删除 + Q` 打开菜单确认第一项 **`HDR 开关`** 已切换为 **`开启`** 或 **`自动`**（`v0.1.0` 默认出厂为 `关闭`）。
   2. 请确认相机已开启 **自动包围曝光（AE Bracket）** 且一次连拍完整拍下了 **3 张** 照片（普通单拍模式拍出的照片会被安全门控自动跳过，绝不会误合成；包围模式下如果只点按一下快门可能只拍了 1 张，需按住快门直到 3 张连拍结束，或在相机菜单开启「包围连拍一键全拍」设置）。
-- **Q3：为什么 Ultra HDR 在安卓上显示 `Ultra HDR` 且 Lumix Lab 秒出图，但 iPhone / Mac 原生相册看不到 HDR 高光？**
-  - 真机单变量实验证实（详见 [`CHANGELOG.md`](./CHANGELOG.md)）：松下 DC-S9（`FW 0210`）机内 Wi-Fi/PTP 预览服务遇到 **3 项 `APP2 MPF`（`NumberOfImages=3`）** 的 JPEG 会直接死锁（且需删图并拔电池冷复位才能恢复）。因为 Apple iOS / macOS 原生相册依赖 `MPF=3` 索引 Gain Map，为保证相机与 **LUMIX Lab** 100% 不卡死，机内直出 Ultra HDR 刻意保留原厂 2 项 `APP2 MPF` 并通过 `GContainer XMP` + 文末 Gain Map（内含 `hdrgm XMP` 与 `ISO 21496-1`）优先兼容 Android / Chrome 与 Lumix Lab。
+- **Q3：Ultra HDR 是否同时支持 iPhone、Android、小红书和 LUMIX Lab？**
+  - **全部支持！** `v0.3.2` 通过单变量实机验证定位到 LUMIX Lab 死锁的唯一原因是 `MPF NumberOfImages = 3`；因此在开启 `Ultra HDR` 时自动省略冗余的 `1440×1080` MPF2 预览图，改写标准 **2 项 `APP2 MPF`（主图 + Gain Map）+ 主图/增益图双 `ISO/IEC 21496-1 APP2`**，已在 DC-S9 真机验证 **机内回放 + LUMIX Lab Wi-Fi 传图完全稳定**，同时在 **iPhone / Mac 相册、Android、Chrome 与小红书**全链路原生激发高光。
 - **Q4：如何暂时停用或彻底卸载本插件？**
   - 只需将 SD 卡插上电脑，删除根目录下的 `S9AUTO.BIN` 和 `S9HDR.DAT`（或换一张普通 SD 卡），重启相机即 100% 恢复原厂状态，机身内部不留任何痕迹。
 
@@ -225,7 +228,7 @@ ctest --test-dir build --output-on-failure -C Release
 依赖 Python 3.10+ 与 [Zig](https://ziglang.org/)（提供零配置 `aarch64-freestanding` 交叉工具链）；运行离线仿真测试另需 `pip install unicorn`。
 
 ```bash
-# 生成 sd_root/S9AUTO.BIN、sd_root/S9HDR.DAT 及发布包 sd_root/lumix-s9-hdr-v0.3.0-fw0210.zip
+# 生成 sd_root/S9AUTO.BIN、sd_root/S9HDR.DAT、sd_root/S9FONT.BIN 及发布包 sd_root/lumix-s9-hdr-v0.3.2-fw0210.zip
 python tools/build_sd_pack.py
 
 # 运行全套 9 场景 AArch64 Unicorn 硬件安全与功能仿真验证

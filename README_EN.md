@@ -2,16 +2,16 @@
 
 **[简体中文文档 (`README.md`)](./README.md)** | **English** | **[🔬 `v0.2.0` Optimization & Algorithm Deep-Dive (CN)](./docs/v0.2.0-optimization-deep-dive.md)** | **[📝 Changelog](./CHANGELOG.md)** | **[📦 Download Release Archive](https://github.com/latteye/lumix-s9-hdr/releases)**
 
-In-camera multi-frame HDR synthesis (native 14-bit Panasonic V8 `.RW2` + Real-Time LUT `.JPG`), **Crazy LUTs 1024 (SD-card 1024-slot real-time 3D LUT hot-injection)**, and True 14-Bit RAW enhancement plugin for **Panasonic LUMIX DC-S9 (Model `MC8259`, Firmware `Ver. 2.1` / `FW 0210`)** — Current Release: **`v0.3.0`**.
+In-camera multi-frame HDR synthesis (native 14-bit Panasonic V8 `.RW2` + Real-Time LUT `.JPG` + cross-platform Ultra HDR), **Crazy LUTs 1024 (SD-card 1024-slot Live-View 3D LUT hot-injection)**, and True 14-Bit RAW enhancement plugin for **Panasonic LUMIX DC-S9 (Model `MC8259`, Firmware `Ver. 2.1` / `FW 0210`)** — Current Release: **`v0.3.2`**.
 
-> **📦 Quick Download (No Compilation Required)**: Go to the **[GitHub Releases page](https://github.com/latteye/lumix-s9-hdr/releases)**, download the latest archive **`lumix-s9-hdr-v0.3.0-fw0210.zip`**, and extract its files directly to the root of your SD card (please read the disclaimer and setup guide below first).
+> **📦 Quick Download (No Compilation Required)**: Go to the **[GitHub Releases page](https://github.com/latteye/lumix-s9-hdr/releases)**, download the latest archive **`lumix-s9-hdr-v0.3.2-fw0210.zip`**, and extract its files directly to the root of your SD card (please read the disclaimer and setup guide below first).
 
 ---
 
 > [!CAUTION]
 > ### ⚠️ IMPORTANT RISK NOTICE & LIABILITY DISCLAIMER (READ BEFORE USE)
 >
-> 1. **Early Development Stage (Experimental `v0.3.0`)**: This project is in **early active development**. While core functionality has been verified across multiple rounds of real hardware testing and ARM64 emulation, unexpected bugs, edge-case incompatibilities, or UI glitches may still occur.
+> 1. **Early Development Stage (Experimental `v0.3.2`)**: This project is in **early active development**. While core functionality has been verified across multiple rounds of real hardware testing and ARM64 emulation, unexpected bugs, edge-case incompatibilities, or UI glitches may still occur.
 > 2. **Strict Camera Model & Firmware Requirement**: This SD-card payload is **exclusively for the Panasonic LUMIX DC-S9 (`MC8259`) running Firmware `Ver. 2.1` (`FW 0210`) ONLY**. **NEVER** attempt to run it on any other LUMIX camera model or any other firmware version (e.g., `1.x`, `2.0`, or future firmware updates). Although the bootloader verifies 6 firmware instruction anchors before executing, cross-version use is strictly unsupported.
 > 3. **Unofficial Community Project**: This repository is an independent open-source research project and is **not** affiliated with, authorized, sponsored, or endorsed by Panasonic Corporation.
 > 4. **No Warranty & Assumption of Risk**: Executing custom freestanding AArch64 code inside the camera's Venus Engine RTOS carries inherent risks, including but not limited to camera freezes, SD card data loss/corruption, voided warranty, or potential hardware/software malfunction. THE SOFTWARE IS PROVIDED **"AS IS", WITHOUT WARRANTY OF ANY KIND**. **By downloading, building, copying, or using this software, you acknowledge and assume 100% of all associated risks. In no event shall the authors or contributors be liable for any direct, indirect, or consequential damages.**
@@ -29,19 +29,20 @@ In-camera multi-frame HDR synthesis (native 14-bit Panasonic V8 `.RW2` + Real-Ti
 
 ---
 
-## ✨ Key Features & `v0.3.0` Major Upgrades
+## ✨ Key Features & `v0.3.2` Major Upgrades
 
 > 🔬 **Engineering Deep-Dive**: Since `v0.2.0`, real-camera HDR synthesis time is cut nearly in half. Read **[`docs/v0.2.0-optimization-deep-dive.md`](./docs/v0.2.0-optimization-deep-dive.md)** for the full architecture breakdown (dual-core lock-free SMP, AArch64 NEON Q15 Loeffler DCT, single-cycle V8 `RBIT`, inverse-variance MLE, one-pass dual-scale alignment, de-ghosting, and academic paper / standard citations).
 
-- **🎨 Crazy LUTs 1024 — RAM-Only 1024-Slot Real-Time 3D LUTs from SD Card (NEW in `v0.3.0`)**:
-  - **Up to 1,024 LUTs Drop-and-Shoot**: Copy `.cube`, `.cub`, or `.vlt` files (`17³`, `33³`, or `65³` grids with custom `DOMAIN_MIN/MAX`, tetrahedral-resampled on the fly to the DC-S9's native `33³` 16-bit grid) into **`LUTS\`** on your SD card root. Automatically scanned at boot via native `DFS_FindFirst` — no import step, breaking past Panasonic's 39-slot library limit.
-  - **100% RAM-Only (Zero NAND / Zero EEPROM Writes)**: Never touches internal LUT storage or persistent backup memory. Four anchor-guarded RAM hooks plus the native ISP hot-reload call apply new colors instantly in Live View and straight-out-of-camera JPEGs, while live-syncing the active `.cube` title in Panasonic's native LUT list and adjustment screens (and restoring the stock UTF-16LE name before any firmware backup copy).
-  - **Smart Physical `LUT` Button Short-Press / Long-Press Split**: Auto-enables whenever `LUTS\` contains at least 1 LUT file (otherwise keeps 100% stock `LUT` button behavior). **Short-press `LUT` (`< 350ms`)** opens Panasonic's native LUT menu on a single tap (preserving native opacity `%`, contrast, saturation, grain, and `Q` Photo Style / Dual-LUT controls); **long-press `LUT` (`>= 350ms`)** or `Delete + LUT` opens the Crazy LUTs 1024 browser directly.
-- **In-Camera LUMIX S5M2 / G100D Dual-Tab OSD Menu**: Crisp `960×640` overlay menu with left-rail D-pad focus switching between **`拍照` (HDR Synthesis, 12 items)** and **`LUT` (Crazy LUTs 1024 Browser)**, `1 Hz` key-hook self-healing, and plain-text `KEY=VALUE` persistence (`A:\S9HDR.CFG`).
-- **Dual-Format Streaming HDR Synthesis + Ultra HDR (`v0.2.0`)**:
+- **🎨 Crazy LUTs 1024 — 60fps Live-View Left Sidebar + Subdirectories + Favorites + 24×24 CJK Font (`v0.3.2`)**:
+  - **60fps Real-Time Viewfinder Preview**: Long-press `LUT` to open a large-font translucent left sidebar leaving the right half of the screen live at 60fps; scrolling triggers 120ms debounced instant LUT previews, `Back` cancels and restores the pre-open LUT, and **short-pressing `LUT` inside the sidebar** commits the highlighted LUT and jumps straight into Panasonic's native LUT adjustment screen (opacity `%`, grain, contrast) without even pressing `SET`.
+  - **Up to 4-Level Subdirectories & Virtual `[★ 收藏]` Favorites**: Organize `.cube` / `.cub` / `.vlt` files into folders under `A:\LUTS\` (`►`/`SET` enters, `◄` goes up), with a persistent virtual top `[★ 收藏]` folder backed by `A:\LUTS\FAVORITE.TXT` (long-press `SET` ≥450ms or press `Q` to favorite/unfavorite).
+  - **24×24 Full CJK External Font (`A:\S9FONT.BIN`) & UTF-8 `TITLE` Probing**: Renders all 20,992 `U+4E00..U+9FFF` characters cleanly with baseline alignment and automatically reads UTF-8 `TITLE` headers from `.cube` files (use ASCII folder/file names on SD due to Panasonic's Shift-JIS `DFS` driver, and put Chinese/custom titles in `.cube` `TITLE "..."`).
+  - **100% RAM-Only (Zero NAND / Zero EEPROM Writes)**: Supports up to 1,024 LUTs (`17³ / 33³ / 65³` tetrahedral-resampled to native `33³`) with zero-race backup-sync guard hooks (`0x11C8C4950`).
+- **Decoupled HDR & LUT Menus**: `Delete + Q` exclusively opens the 12-item LUMIX-styled **In-Camera HDR Menu**; long-press `LUT` opens the **Crazy LUTs Left Sidebar**; short-press `LUT` opens Panasonic's native LUT menu on a single tap.
+- **Dual-Format Streaming HDR Synthesis + Cross-Platform Ultra HDR (`v0.3.2` — iOS + Android + Xiaohongshu + LUMIX Lab)**:
   - **Native 14-Bit V8 `.RW2` HDR**: Clones the `0 EV` reference frame's EXIF, MakerNote, white balance, color matrices, and embedded previews; performs reference-anchored de-ghosting, inverse-variance MLE exposure fusion, and chroma-preserving `2×2` Bayer $C^1$ highlight rolloff into a genuine lossless Panasonic V8 `.RW2` — **natively recognized by in-camera Playback, in-camera `RAW Processing -> Real-Time LUT`, and LUMIX Lab**.
-  - **Real-Time LUT `.JPG` Multi-Scale Pyramid HDR**: Improved Mertens exposure-fusion Laplacian pyramid operating directly on 3 camera-rendered LUT JPEGs (fusing the `160×120` EXIF thumbnail, `1440×1080` MPF dual-stream preview, and full-res primary image). Can also run in **JPG-only HDR mode** when `Keep HDR RW2` is turned off.
-  - **Ultra HDR (`GContainer XMP` + Gain Map `ISO/IEC 21496-1`, `v0.2.0`, Experimental — Android Viewing Only)**: Optional toggle on menu row 11. Preserves 100% SDR compatibility and Real-Time LUT colors while streaming a `1/8`-res super-white highlight Gain Map at EOF (keeping Panasonic's native 2-entry `APP2 MPF` verbatim so DC-S9 Lumix Lab never deadlocks, writing primary `APP1 GContainer XMP`, and embedding `APP1 hdrgm XMP` + `APP2 ISO 21496-1` inside the Gain Map). Verified on hardware for **instant LUMIX Lab thumbnails + native Android Ultra HDR highlight boost**; **Apple iOS / macOS Photos are not currently supported** because Apple `ImageIO` requires `MPF=3`, which deadlocks the DC-S9 Lumix Lab firmware daemon (see [`CHANGELOG.md`](./CHANGELOG.md)).
+  - **Real-Time LUT `.JPG` Multi-Scale Pyramid HDR**: Improved Mertens exposure-fusion Laplacian pyramid operating directly on 3 camera-rendered LUT JPEGs (fusing the `160×120` EXIF thumbnail and full-res primary image). Can also run in **JPG-only HDR mode** when `Keep HDR RW2` is turned off.
+  - **Cross-Platform Ultra HDR (`OFF / Standard / Strong`, `v0.3.2` Breakthrough)**: Menu row 11 offers `Standard (2.2–2.4 EV)` and `Strong (2.65 EV)` modes with smooth lit-surface lift, real `-EV` highlight recovery, and a $C^1$ filmic highlight shoulder to prevent flat `GM=255` overexposure. Uses a hardware-verified **2-entry `APP2 MPF` (`Primary + GainMap`) + dual `ISO/IEC 21496-1 APP2` + `GContainer` / `hdrgm:OplusScale`** layout (omitting the redundant 1440×1080 MPF2 preview so `NumberOfImages` stays `2`) — **100% LUMIX Lab deadlock-free AND natively excites HDR highlights on Apple iPhone/Mac (iOS 18+), Android, Chrome, and Xiaohongshu**!
 - **Fast Fuse Mode (`v0.2.0`)**: Optional toggle on menu row 10 (`极速合成`, default `OFF`). Uses fixed-point Mertens fusion, skips auxiliary chroma AC coefficients, and copies the anchor's MPF2 preview verbatim to shave off extra JPEG fusion time while keeping full-quality pyramid fusion as the default.
 - **True Dual-Core SMP & End-to-End Speedups (`v0.2.0`)**:
   - **Active 2-Core SMP on Real Hardware**: Uses `FW 0210` native RTOS helper scheduling for both **JPG (Core 0 decode ∥ Core 1 fuse+encode)** and **RW2 (2-core parallel decode/fuse/encode)**, paired with 3-frame RAM preloading (`JPG_PRELOAD`) and zero-copy `file_rename` commit. Measured on real DC-S9 hardware: 14-bit `JPG + RW2 + Ultra HDR` drops from ~40 s down to **~24–25 s**, and pure JPG HDR completes in **~5–6 s**.
@@ -79,20 +80,22 @@ Stock LUMIX firmware does not boot custom files from the SD card out of the box.
 ### Step 3: Download the Release Archive & Extract to Your SD Card Root
 
 1. Format an SD card in-camera first (recommended: UHS-II V60 or fast UHS-I V30) so the standard `DCIM` folder structure is ready.
-2. Open the **[GitHub Releases page](https://github.com/latteye/lumix-s9-hdr/releases)** and download **`lumix-s9-hdr-v0.3.0-fw0210.zip`**. Extracting the archive gives you the packaged files:
+2. Open the **[GitHub Releases page](https://github.com/latteye/lumix-s9-hdr/releases)** and download **`lumix-s9-hdr-v0.3.2-fw0210.zip`**. Extracting the archive gives you the packaged files:
    - `S9AUTO.BIN` (bootloader, `~1.1 KB`, with `FNV-1a32` verification and battery-free hot reload across all hooks)
-   - `S9HDR.DAT` (resident HDR + Crazy LUTs payload, `~264 KB` in `v0.3.0`, within the `288 KiB` loader cap)
+   - `S9HDR.DAT` (resident HDR + Crazy LUTs payload, `~282 KB` in `v0.3.2`, within the `288 KiB` loader cap)
+   - `S9FONT.BIN` (`24×24` full CJK font, `~1.5 MB`, for crisp Chinese `.cube` `TITLE` display in the LUT sidebar)
    - `S9HDR.CFG` (default plain-text `KEY=VALUE` configuration, automatically updated when you change menu settings in-camera; **when upgrading, keep your existing `S9HDR.CFG`**)
-3. Insert the SD card into your computer and copy **`S9AUTO.BIN`**, **`S9HDR.DAT`**, and **`S9HDR.CFG`** directly into the **top-level root directory** of the SD card (do **not** put them inside a subfolder or inside `DCIM`). To use **Crazy LUTs 1024**, simply create a **`LUTS\`** folder at the root and drop up to 1,024 `.cube` / `.cub` / `.vlt` files inside:
+3. Insert the SD card into your computer and copy **`S9AUTO.BIN`**, **`S9HDR.DAT`**, **`S9FONT.BIN`**, and **`S9HDR.CFG`** directly into the **top-level root directory** of the SD card (do **not** put them inside a subfolder or inside `DCIM`). To use **Crazy LUTs 1024**, create a **`LUTS\`** folder at the root (ASCII subfolders supported) and drop up to 1,024 `.cube` / `.cub` / `.vlt` files inside:
 
 ```text
 SD Card Root (e.g. H:\)
 ├── S9AUTO.BIN      <-- Must be at the root! (Back up any existing latent-venus S9AUTO.BIN first)
 ├── S9HDR.DAT       <-- Must be at the root!
+├── S9FONT.BIN      <-- 24×24 CJK external font for Chinese .cube TITLE display
 ├── S9HDR.CFG       <-- Default HDR menu settings (updated automatically when changed in-camera)
 ├── S9HDR.TXT       <-- (Auto-created) Boot & HDR fusion diagnostic log
 ├── S9LUT.TXT       <-- (Auto-created) Crazy LUTs scan & RAM-injection diagnostic log
-├── LUTS\           <-- (Optional) Put up to 1,024 .cube / .cub / .vlt files to auto-enable Crazy LUTs
+├── LUTS\           <-- (Optional) Put up to 1,024 .cube / .cub / .vlt files (ASCII subdirs + FAVORITE.TXT supported)
 └── DCIM\
     └── 100_PANA\   <-- Standard camera photo directory
 ```
@@ -151,7 +154,7 @@ Want the camera to **automatically switch into 3-shot AEB** when HDR is `ON/AUTO
 | `[1/2]` | **运动去鬼影** (De-Ghosting) | `关闭` (OFF) / **`标准` (Standard)** / `强力` (Strong) | JPEG uses available camera thumbnails to estimate exposure differences and feather moving regions into the reference. Large images without usable thumbnails retain chroma detection. RAW rejects inconsistent samples using noise and exposure tolerances. Strong can reduce denoising and dynamic range in moving areas. |
 | `[2/2]` | **菜单唤醒按键** (Wake Shortcut) | `删除` / **`删除+Q`** / `Q` | Customizes the Live-View shortcut that opens this menu (default `删除+Q`, zero single-key conflict). |
 | `[2/2]` | **极速合成** (Fast Fuse, `v0.2.0`) | **`关闭` (OFF)** / `开启` (ON) | Enables fixed-point Mertens fusion, auxiliary chroma-AC skipping, and verbatim anchor MPF2 preview copy for faster JPEG fusion. |
-| `[2/2]` | **Ultra HDR** (`v0.2.0`) | **`关闭` (OFF)** / `开启` (ON) | Embeds a `GContainer XMP` + super-white Gain Map for Android Ultra HDR viewing while preserving full SDR, LUT, and LUMIX Lab compatibility (iOS/macOS Photos unsupported; see FAQ Q3). |
+| `[2/2]` | **Ultra HDR** (`v0.3.2`) | **`关闭` (OFF)** / `标准` (Standard) / `强力` (Strong) | Emits a 2-entry `APP2 MPF` (`Primary + GainMap`) + dual `ISO/IEC 21496-1` + `GContainer`/`OplusScale` Gain Map with filmic highlight shoulder — native HDR on **iPhone/Mac, Android, Chrome & Xiaohongshu** with zero **LUMIX Lab** deadlock. |
 | `[2/2]` | **立即合成最近3张 [测试]** (Fuse Last 3 [Test]) | Press `MENU/SET` | Manually triggers HDR fusion on the latest 3 shots in the active DCIM folder (for testing). |
 
 ---
@@ -167,8 +170,8 @@ Want the camera to **automatically switch into 3-shot AEB** when HDR is `ON/AUTO
 - **Q2: Nothing merged after pressing the shutter?**
   1. Open the menu (`Delete + Q`) and verify Row 1 (**`HDR 开关`**) is set to **`开启` (`ON`)** or **`自动` (`AUTO`)** (`v0.1.0` defaults to `OFF`).
   2. Make sure your camera is in **AE Bracket** mode and all **3 bracketed frames** actually fired (ordinary single shots are intentionally ignored by the EXIF bracket guard; if tapping the shutter only fired 1 frame in AEB mode, hold the shutter button until all 3 frames complete, or enable single-press bracket burst in the stock LUMIX menu).
-- **Q3: Why does Ultra HDR light up on Android and load instantly in LUMIX Lab, while iOS / macOS Photos displays it as SDR?**
-  - Single-variable hardware testing on DC-S9 (`FW 0210`, see [`CHANGELOG.md`](./CHANGELOG.md)) proved that changing `APP2 MPF` `NumberOfImages` from `2` to `3` alone permanently deadlocks the camera's in-RAM Wi-Fi/PTP preview daemon until the file is deleted and the battery is pulled. Because Apple iOS / macOS Photos (`ImageIO`) relies on a 3rd MPF entry (`MPF=3`) to locate the Gain Map, in-camera Ultra HDR deliberately preserves the stock 2-entry `APP2 MPF` and uses `GContainer XMP` + EOF Gain Map (`hdrgm XMP` + `ISO 21496-1`) so Android/Chrome HDR and LUMIX Lab both work reliably.
+- **Q3: Does Ultra HDR work on iPhone / Mac, Android, Xiaohongshu, AND LUMIX Lab simultaneously?**
+  - **Yes!** Hardware testing in `v0.3.2` confirmed that LUMIX Lab only deadlocks on **`MPF NumberOfImages = 3`**. When `Ultra HDR` is enabled, the firmware omits the redundant `1440×1080` MPF2 preview and writes a clean **2-entry `APP2 MPF` (`Primary + GainMap`) + dual `ISO/IEC 21496-1 APP2`** layout — verified deadlock-free in DC-S9 Playback and **LUMIX Lab**, while lighting up HDR highlights natively across **iOS 18+ / macOS Photos, Android, Chrome, and Xiaohongshu**.
 - **Q4: How do I disable or completely uninstall the plugin?**
   - Delete `S9AUTO.BIN` and `S9HDR.DAT` from the SD card root (or insert any other SD card) and power-cycle the camera. Nothing is ever modified in internal flash or EEPROM.
 
@@ -213,7 +216,7 @@ ctest --test-dir build --output-on-failure -C Release
 Requires Python 3.10+ and [Zig](https://ziglang.org/) (`zig cc` AArch64 cross-compiler), plus `pip install unicorn` for ARM64 CPU emulation:
 
 ```bash
-# Build sd_root/S9AUTO.BIN, sd_root/S9HDR.DAT, and sd_root/lumix-s9-hdr-v0.3.0-fw0210.zip
+# Build sd_root/S9AUTO.BIN, sd_root/S9HDR.DAT, sd_root/S9FONT.BIN, and sd_root/lumix-s9-hdr-v0.3.2-fw0210.zip
 python tools/build_sd_pack.py
 
 # Run all 9 AArch64 Unicorn hardware-safety & functional emulation scenarios
