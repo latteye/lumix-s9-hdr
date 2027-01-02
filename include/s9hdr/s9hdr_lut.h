@@ -30,10 +30,10 @@ extern "C" {
 #define S9_LUT_VENUS_CUBE33_SIZE    33u
 #define S9_LUT_VENUS_CUBE33_NODES   (33u * 33u * 33u) /* 35937 */
 
-#define S9_LUT_TITLE_MAX            36u
+#define S9_LUT_TITLE_MAX            64u
 #define S9_LUT_PSTAG_MAX            16u
-#define S9_LUT_PATH_MAX             40u
-#define S9_LUT_ENTRY_TITLE_MAX      20u
+#define S9_LUT_PATH_MAX             64u   /* Up to ~20 UTF-8 Chinese chars or 63 ASCII chars */
+#define S9_LUT_ENTRY_TITLE_MAX      60u   /* Exact 128 B s9_lut_entry_t (128 KiB for 1024) */
 
 /* Known Panasonic DC-S9 PhotoStyle IDs (confirmed V-Log=0x0A, LUT=0x23, ARRI=0x25) */
 typedef enum s9_photostyle_id {
@@ -61,7 +61,8 @@ typedef enum s9_photostyle_id {
 typedef enum s9_lut_flags {
     S9_LUT_FLAG_VALID    = 0x01u,
     S9_LUT_FLAG_VLT      = 0x02u,
-    S9_LUT_FLAG_FAVORITE = 0x04u
+    S9_LUT_FLAG_FAVORITE = 0x04u,
+    S9_LUT_FLAG_DIR      = 0x08u
 } s9_lut_flags_t;
 
 typedef struct s9_lut_meta {

@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 /* LUMIX S5M2 / G100D style in-camera Shooting Menu > HDR (2-page, 12 items) */
-#define S9_HDR_MENU_ITEM_COUNT 13U
+#define S9_HDR_MENU_ITEM_COUNT 12U
 
 typedef enum s9_hdr_mode {
     S9_HDR_MODE_OFF  = 0,
@@ -50,11 +50,12 @@ typedef enum s9_hdr_key {
     S9_KEY_RIGHT = 5,
     S9_KEY_OK    = 6,
     S9_KEY_QUICK = 7, /* HDR tab: OFF->AUTO->ON; LUT tab: switch LUT1/LUT2 */
-    S9_KEY_BACK     = 8,  /* Close menu overlay */
-    S9_KEY_TAB      = 9,  /* Switch between Tab 0 (HDR) and Tab 1 (Crazy LUTs 1024) */
-    S9_KEY_OPEN_LUT = 10, /* Open menu directly on Tab 1 (Crazy LUTs 1024) via long-press LUT */
-    S9_KEY_DIAL_L   = 11, /* Front/rear dial CCW: HDR value -1 / LUT page -10 */
-    S9_KEY_DIAL_R   = 12  /* Front/rear dial CW:  HDR value +1 / LUT page +10 */
+    S9_KEY_BACK       = 8,  /* Close menu overlay (cancel & restore in LUT sidebar) */
+    S9_KEY_LUT_NATIVE = 9,  /* Short-press LUT inside LUT sidebar: commit & open Panasonic native LUT UI */
+    S9_KEY_OPEN_LUT   = 10, /* Long-press LUT: open Left Floating LUT Sidebar directly */
+    S9_KEY_DIAL_L     = 11, /* Front/rear dial CCW: HDR value -1 / LUT page -10 */
+    S9_KEY_DIAL_R     = 12, /* Front/rear dial CW:  HDR value +1 / LUT page +10 */
+    S9_KEY_FAV_TOGGLE = 13  /* Long-press SET or Q in LUT sidebar: add/remove favorite */
 } s9_hdr_key_t;
 
 typedef enum s9_menu_tab {
@@ -82,7 +83,7 @@ typedef struct s9_hdr_cfg {
     uint8_t shoulder_pct;    /* 35..90 (default: 65 -> 0.65) */
     uint8_t wake_key;        /* s9_hdr_wake_key_t (default: S9_WAKE_DEL_Q) */
     uint8_t fast_fuse;       /* 0 = Standard full-quality core (default), 1 = Fast synthesis */
-    uint8_t ultra_hdr;       /* 0 = Standard SDR JPEG (default), 1 = Ultra HDR ISO 21496-1 Gain Map */
+    uint8_t ultra_hdr;       /* 0 = Off (SDR), 1 = Standard (2.5-3.2 EV), 2 = Strong (3.2 EV) */
 } s9_hdr_cfg_t;
 
 typedef struct s9_hdr_menu_state {
@@ -105,17 +106,29 @@ typedef struct s9_hdr_menu_state {
     uint16_t dcf_filenum;     /* live camera DCF file number (e.g. 2999) */
     uint16_t last_out_num;    /* last fused output file number (0 if none yet) */
 
-    /* Crazy LUTs (1024-LUT Browser, Tab 1) & Left-Rail Tab Focus state */
+    /* Crazy LUTs (Bottom Floating Live-Preview Browser, Tab 1) & Multi-Level Dir state */
     uint8_t  active_tab;      /* s9_menu_tab_t: 0 = HDR, 1 = Crazy LUTs */
-    bool     tab_focus;       /* true when D-pad cursor is on the left vertical tab rail */
+    bool     tab_focus;       /* true when D-pad cursor is on the left vertical tab rail (Tab 0) */
     uint8_t  lut_ch;          /* active browser channel (0 = single active LUT) */
-    uint8_t  lut_status;      /* 0=idle, 1=loading, 2=applied, 3=error */
+    uint8_t  lut_status;      /* 0=idle, 1=loading, 2=applied/preview, 3=error, 4=fav_added, 5=fav_removed */
     uint8_t  lut_apply_ch;    /* channel requested for load/unload */
-    uint16_t lut_cursor;      /* 0 = [OFF] Stock, 1..count = catalog[cursor - 1] */
-    uint16_t lut_scroll;      /* top visible row in 7-row LUT list */
-    int32_t  lut_apply_idx;   /* -1 = unload/stock, >=0 = catalog index */
-    bool     lut_apply_requested;
-    bool     lut_rescan_requested;
+    uint16_t lut_cursor;      /* Root: 0=[收藏], 1=[OFF], 2..=entries; Subdir/Fav: 0..N-1 */
+    uint16_t lut_scroll;      /* top visible row in 8-row large-font left sidebar */
+    int32_t  lut_apply_idx;   /* -1 = unload/stock, >=0 = catalog idx, -2 = use lut_apply_rel_path */
+    char     lut_apply_rel_path[192];  /* explicit relative path for favorites / cross-dir preview */
+    bool     lut_apply_requested;      /* legacy/immediate apply request */
+    bool     lut_preview_requested;    /* debounced live-preview on cursor movement */
+    bool     lut_commit_requested;     /* SET / LUT confirmed highlighted LUT/OFF & closed sidebar */
+    bool     lut_open_native_requested;/* Short-press LUT in sidebar: hand off to Panasonic native LUT UI */
+    bool     lut_cancel_requested;     /* BACK cancelled preview -> restore pre-open snapshot */
+    bool     lut_fav_save_requested;   /* Persist A:\LUTS\FAVORITE.TXT after add/remove */
+    bool     lut_dir_enter_requested;  /* RIGHT/SET on [目录] -> push into lut_dir_target */
+    bool     lut_dir_leave_requested;  /* LEFT in subdir -> pop to parent dir */
+    bool     lut_rescan_requested;     /* Rescan current directory */
+    char     lut_dir_target[64];       /* subdirectory name to enter (UTF-8) */
+    bool     lut_snapshot_valid;       /* true while LUT browser holds pre-open LUT snapshot */
+    uint8_t  lut_snap_was_active;      /* 1 if an SD LUT was active before opening browser */
+    char     lut_snap_rel_path[192];   /* relative path under A:\LUTS\ to restore on cancel (UTF-8) */
 } s9_hdr_menu_state_t;
 
 /* Live-view / 0 EV histogram summary for smartphone-style Auto HDR trigger */
@@ -168,10 +181,12 @@ int s9_hdr_plan_burst_cleanup(const char *const *rw2_paths,
                               bool save_originals,
                               s9_burst_cleanup_plan_t *out_plan);
 
+/* Register optional full CJK external font (A:\S9FONT.BIN, "S9FT" v1) loaded into DRAM. */
+void s9_hdr_osd_set_ext_font(const void *font_bin, size_t font_bytes);
+
 /*
  * Render HUD badge + optional 12-item Shooting Menu > HDR onto a
- * 960x640 ARGB8888 Layer 0 framebuffer. Zero heap allocation, zero external
- * font or stdio dependencies.
+ * 960x640 ARGB8888 Layer 0 framebuffer. Zero heap allocation, zero stdio dependency.
  */
 void s9_hdr_osd_render(uint32_t *argb_fb,
                        uint32_t width,

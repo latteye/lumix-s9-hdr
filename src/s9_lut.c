@@ -877,6 +877,14 @@ uint16_t s9_lut_catalog_parse_index(s9_lut_catalog_t *cat, const char *text, siz
     return (uint16_t)(cat->count - start_count);
 }
 
+static int catalog_entry_cmp(const s9_lut_entry_t *a, const s9_lut_entry_t *b) {
+    /* Directories always sort ahead of LUT files */
+    int da = ((a->flags & S9_LUT_FLAG_DIR) != 0u) ? 0 : 1;
+    int db = ((b->flags & S9_LUT_FLAG_DIR) != 0u) ? 0 : 1;
+    if (da != db) return da - db;
+    return ascii_icmp(a->rel_path, b->rel_path);
+}
+
 void s9_lut_catalog_sort(s9_lut_catalog_t *cat) {
     if (!cat || !cat->entries || cat->count < 2u) return;
     /* In-place Shell sort (Knuth gaps, zero recursion, minimal stack) */
@@ -889,7 +897,7 @@ void s9_lut_catalog_sort(s9_lut_catalog_t *cat) {
         for (uint16_t i = gap; i < n; ++i) {
             s9_lut_entry_t tmp = cat->entries[i];
             uint16_t j = i;
-            while (j >= gap && ascii_icmp(cat->entries[j - gap].rel_path, tmp.rel_path) > 0) {
+            while (j >= gap && catalog_entry_cmp(&cat->entries[j - gap], &tmp) > 0) {
                 cat->entries[j] = cat->entries[j - gap];
                 j = (uint16_t)(j - gap);
             }
